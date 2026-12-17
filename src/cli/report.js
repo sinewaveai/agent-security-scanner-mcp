@@ -3,7 +3,7 @@
 import { existsSync, writeFileSync, mkdirSync } from 'fs';
 import { resolve, join } from 'path';
 import { scanProject } from '../tools/scan-project.js';
-import { saveResult, loadHistory, getTrends, diffResults } from '../history.js';
+import { saveResult, loadHistory, getTrends, diffResults, isComparableScan } from '../history.js';
 import { normalizeFindings } from '../lib/normalize-finding.js';
 import { scoreBatch } from '../lib/aivss.js';
 import { loadControls } from '../lib/compliance-controls.js';
@@ -255,7 +255,7 @@ function buildIssuesTable(issues) {
 
 // Generate the full HTML report
 function generateHtml(scanResult, history, diff) {
-  const grade = scanResult.grade || 'A';
+  const grade = scanResult.grade ?? 'N/A';
   const gradeColor = GRADE_COLORS[grade] || '#6b7280';
   const bySeverity = scanResult.by_severity || { error: 0, warning: 0, info: 0 };
   const byCategory = scanResult.by_category || {};
@@ -302,6 +302,7 @@ function generateHtml(scanResult, history, diff) {
       </div>
     </div>
 
+    ${scanResult.grade ? '' : `<p role="status">${escapeHtml(scanResult.message || 'No grade assigned.')}</p>`}
     <!-- Summary Cards -->
     <div style="display: flex; gap: 16px; margin-bottom: 24px;">
       <div style="background: white; border-radius: 12px; padding: 16px 20px; flex: 1; box-shadow: 0 1px 3px rgba(0,0,0,0.08);">
@@ -309,7 +310,7 @@ function generateHtml(scanResult, history, diff) {
         <div style="font-size: 13px; color: #6b7280;">Files Scanned</div>
       </div>
       <div style="background: white; border-radius: 12px; padding: 16px 20px; flex: 1; box-shadow: 0 1px 3px rgba(0,0,0,0.08);">
-        <div style="font-size: 28px; font-weight: 700; color: ${issuesCount > 0 ? '#ef4444' : '#22c55e'};">${issuesCount}</div>
+        <div style="font-size: 28px; font-weight: 700; color: ${issuesCount > 0 ? '#ef4444' : gradeColor};">${issuesCount}</div>
         <div style="font-size: 13px; color: #6b7280;">Total Issues</div>
       </div>
       <div style="background: white; border-radius: 12px; padding: 16px 20px; flex: 1; box-shadow: 0 1px 3px rgba(0,0,0,0.08);">
@@ -368,6 +369,7 @@ function generateHtml(scanResult, history, diff) {
  * Exported for testing.
  */
 export function buildThreatModel(scanResult) {
+  if (scanResult.scan_status && scanResult.scan_status !== 'complete') return null;
   // scan_project wraps scan_security — tag findings as scan_security so
   // controls scoped to either tool can see them. Duplicate each finding
   // under both source_tools for correct evaluator scoping.
@@ -442,7 +444,7 @@ export async function runReport(args) {
   const daysIdx = args.indexOf('--days');
   const days = daysIdx !== -1 && args[daysIdx + 1] ? parseInt(args[daysIdx + 1], 10) : 90;
 
-  console.log(`\n  Scanning ${dirPath}...\n`);
+  if (!jsonOutput) console.log(`\n  Scanning ${dirPath}...\n`);
 
   // Run the project scan with full verbosity to get all data
   const result = await scanProject({
@@ -458,15 +460,15 @@ export async function runReport(args) {
 
   // Save result to history
   const savedPath = saveResult(dirPath, scanResult);
-  console.log(`  Results saved to ${savedPath}`);
+  if (!jsonOutput) console.log(`  Results saved to ${savedPath}`);
 
   // Load history for trends
   const trends = getTrends(dirPath, days);
 
-  // Load previous scan for diff (second-to-last entry, since we just saved the current one)
-  const history = loadHistory(dirPath, days);
+  // Comparing a partial scan would incorrectly report missing issues as fixed.
+  const history = loadHistory(dirPath, days).filter(isComparableScan);
   let diff = null;
-  if (history.length >= 2) {
+  if (isComparableScan(scanResult) && history.length >= 2) {
     const previous = history[history.length - 2];
     diff = diffResults(scanResult, previous);
   }
@@ -481,7 +483,7 @@ export async function runReport(args) {
     };
 
     console.log(JSON.stringify(jsonReport, null, 2));
-    return;
+    return scanResult;
   }
 
   if (threatModel) {
@@ -498,7 +500,8 @@ export async function runReport(args) {
   console.log(`  Report written to ${reportPath}`);
 
   // Print summary
-  const grade = scanResult.grade || 'A';
+  const grade = scanResult.grade ?? 'N/A';
+  if (!scanResult.grade) console.log(`  ${scanResult.message || 'No grade assigned.'}`);
   const total = scanResult.issues_count || scanResult.total || 0;
   const filesScanned = scanResult.files_scanned || 0;
   console.log(`\n  Grade: ${grade} | ${total} issue(s) across ${filesScanned} file(s)`);
@@ -512,4 +515,5 @@ export async function runReport(args) {
   }
 
   console.log('');
+  return scanResult;
 }

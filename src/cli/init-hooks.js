@@ -1,31 +1,48 @@
 // src/cli/init-hooks.js
 // CLI command: init-hooks
-// Installs Claude Code hooks for automatic security scanning on file write/edit.
+// Install local prompt checks for Claude Code edits and optional Bash commands.
 
 import { existsSync, readFileSync, writeFileSync, copyFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 
-const SCANNER_HOOK_MARKER = 'agent-security-scanner-mcp';
-
-function buildHooksConfig(withPromptGuard) {
-  const hooks = {
-    'post-tool-use': [
-      {
-        matcher: 'Write|Edit|MultiEdit',
-        command: `npx agent-security-scanner-mcp scan-security "$TOOL_INPUT_FILE_PATH" --verbosity minimal`,
-      },
-    ],
-  };
-
-  if (withPromptGuard) {
-    hooks['pre-tool-use'] = [
-      {
-        matcher: 'Bash',
-        command: `npx agent-security-scanner-mcp scan-prompt "$TOOL_INPUT_COMMAND" --verbosity minimal`,
-      },
-    ];
+// Fixed commands receive JSON over stdin. Never put tool input in a shell command.
+const hookCommand = 'npx --no-install agent-security-scanner-mcp claude-hook';
+const managed = [
+  {
+    event: 'PostToolUse', matcher: 'Write|Edit|MultiEdit', legacy: 'post-tool-use',
+    previous: 'npx agent-security-scanner-mcp scan-security "$TOOL_INPUT_FILE_PATH" --verbosity minimal'
+  },
+  {
+    event: 'PreToolUse', matcher: 'Bash', legacy: 'pre-tool-use',
+    previous: 'npx agent-security-scanner-mcp scan-prompt "$TOOL_INPUT_COMMAND" --verbosity minimal'
   }
+];
 
+function mergeHooks(existing, withPromptGuard) {
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+    throw new Error('Expected hooks to be a JSON object. Settings unchanged.');
+  }
+  const hooks = { ...existing };
+  for (const { event, matcher, legacy, previous } of managed) {
+    const groups = hooks[event] ?? [];
+    const oldGroups = hooks[legacy] ?? [];
+    if (!Array.isArray(groups) || !Array.isArray(oldGroups)) {
+      throw new Error('Expected hook entries to be arrays. Settings unchanged.');
+    }
+    const keep = oldGroups.filter(group => !(group?.matcher === matcher && group.command === previous));
+    const upgrading = keep.length !== oldGroups.length;
+    if (upgrading) {
+      if (keep.length) hooks[legacy] = keep;
+      else delete hooks[legacy];
+    }
+    // Retain a previously opted-in Bash guard when updating the write hook.
+    if (event === 'PreToolUse' && !withPromptGuard && !upgrading) continue;
+    const installed = groups.some(group => group?.matcher === matcher && Array.isArray(group.hooks) &&
+      group.hooks.some(h => h?.type === 'command' && h.command === hookCommand));
+    if (!installed) {
+      hooks[event] = [...groups, { matcher, hooks: [{ type: 'command', command: hookCommand }] }];
+    }
+  }
   return hooks;
 }
 
@@ -48,37 +65,6 @@ function parseFlags(args) {
   return flags;
 }
 
-function containsScannerHook(hooksObj) {
-  if (!hooksObj || typeof hooksObj !== 'object') return false;
-  for (const eventHooks of Object.values(hooksObj)) {
-    if (!Array.isArray(eventHooks)) continue;
-    if (eventHooks.some(h => h.command && h.command.includes(SCANNER_HOOK_MARKER))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function mergeHooks(existingHooks, newHooks) {
-  const merged = { ...existingHooks };
-
-  for (const [event, hooks] of Object.entries(newHooks)) {
-    if (!merged[event]) {
-      merged[event] = hooks;
-      continue;
-    }
-
-    // Filter out existing scanner hooks for this event
-    const nonScanner = merged[event].filter(h =>
-      !h.command || !h.command.includes(SCANNER_HOOK_MARKER)
-    );
-
-    merged[event] = [...nonScanner, ...hooks];
-  }
-
-  return merged;
-}
-
 export async function runInitHooks(args) {
   const flags = parseFlags(args);
 
@@ -88,11 +74,6 @@ export async function runInitHooks(args) {
   const settingsPath = join(settingsDir, 'settings.json');
 
   console.log(`  Settings: ${settingsPath}`);
-  console.log(`  Prompt guard: ${flags.withPromptGuard ? 'enabled' : 'disabled (use --with-prompt-guard to enable)'}`);
-  console.log('');
-
-  const newHooks = buildHooksConfig(flags.withPromptGuard);
-
   // Read existing settings
   let existing = {};
   let fileExisted = false;
@@ -107,12 +88,10 @@ export async function runInitHooks(args) {
     }
   }
 
-  if (containsScannerHook(existing.hooks)) {
-    console.log('  Scanner hooks already configured. Updating...');
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+    throw new Error('Expected a settings object. Settings unchanged.');
   }
-
-  // Merge hooks non-destructively
-  const mergedHooks = mergeHooks(existing.hooks || {}, newHooks);
+  const mergedHooks = mergeHooks(existing.hooks ?? {}, flags.withPromptGuard);
   const merged = { ...existing, hooks: mergedHooks };
   const output = JSON.stringify(merged, null, 2) + '\n';
 
@@ -120,6 +99,11 @@ export async function runInitHooks(args) {
     console.log('  [dry-run] Would write:\n');
     console.log('  ' + output.split('\n').join('\n  '));
     console.log('  No changes made.\n');
+    return;
+  }
+
+  if (JSON.stringify(existing) === JSON.stringify(merged)) {
+    console.log('  Scanner hooks already configured. No changes made.');
     return;
   }
 
@@ -137,28 +121,9 @@ export async function runInitHooks(args) {
   writeFileSync(settingsPath, output);
   console.log(`  Wrote: ${settingsPath}\n`);
 
-  console.log('  Hooks installed:');
-  for (const [event, hooks] of Object.entries(newHooks)) {
-    for (const hook of hooks) {
-      console.log(`    - [${event}] Matcher: ${hook.matcher}`);
-    }
+  console.log('  PostToolUse checks inserted text for prompt risks after edits. It cannot undo writes.');
+  if (mergedHooks.PreToolUse?.some(g => Array.isArray(g?.hooks) && g.hooks.some(h => h?.command === hookCommand))) {
+    console.log('  PreToolUse checks proposed Bash commands before execution.');
   }
-
-  console.log('\n  Security scanning is now automatic for file writes and edits.');
-  console.log('  Restart Claude Code for hooks to take effect.\n');
-
-  if (!existsSync(join(process.cwd(), '.scannerrc.yaml')) &&
-      !existsSync(join(process.cwd(), '.scannerrc.yml')) &&
-      !existsSync(join(process.cwd(), '.scannerrc.json'))) {
-    console.log('  Tip: Create a .scannerrc.yaml to customize scanning:');
-    console.log('');
-    console.log('    version: 1');
-    console.log('    suppress:');
-    console.log('      - rule: "insecure-random"');
-    console.log('    exclude:');
-    console.log('      - "node_modules/**"');
-    console.log('      - "dist/**"');
-    console.log('    severity_threshold: "warning"');
-    console.log('');
-  }
+  console.log('  Keep the scanner installed locally for npx --no-install. Restart Claude Code.');
 }

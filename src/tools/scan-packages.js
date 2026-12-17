@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { readFileSync, existsSync } from "fs";
-import { isHallucinated, getTotalPackages } from './check-package.js';
+import { lookupPackageName, getTotalPackages } from './check-package.js';
 
 // Package import patterns by ecosystem
 const IMPORT_PATTERNS = {
@@ -76,19 +76,7 @@ export async function scanPackages({ file_path, ecosystem, verbosity }) {
   const code = readFileSync(file_path, 'utf-8');
   const packages = extractPackages(code, ecosystem);
 
-  const results = packages.map(pkg => {
-    const check = isHallucinated(pkg, ecosystem);
-    if (check.unknown) {
-      return { package: pkg, status: "unknown", reason: check.reason };
-    }
-    return {
-      package: pkg,
-      legitimate: !check.hallucinated,
-      hallucinated: check.hallucinated,
-      bloom_filter: !!check.bloomFilter,
-      confidence: check.bloomFilter ? "medium" : "high"
-    };
-  });
+  const results = packages.map(pkg => lookupPackageName(pkg, ecosystem));
 
   const hallucinated = results.filter(r => r.hallucinated);
   const legitimate = results.filter(r => r.legitimate);
@@ -98,18 +86,27 @@ export async function scanPackages({ file_path, ecosystem, verbosity }) {
   // Determine verbosity (default: compact)
   const level = verbosity || 'compact';
 
-  const recommendation = hallucinated.length > 0
-    ? `Found ${hallucinated.length} potentially hallucinated package(s): ${hallucinated.map(r => r.package).join(', ')}`
-    : unknown.length > 0
-      ? `${unknown.length} package(s) could not be verified (no data available for ${ecosystem})`
-      : "All packages verified as legitimate";
+  let summary;
+  if (!packages.length) {
+    summary = "No package names found.";
+  } else if (unknown.length) {
+    summary = `No bundled data available for ${unknown.length} package name(s).`;
+  } else if (hallucinated.length) {
+    summary = `${hallucinated.length} name(s) absent from bundled data. Check the current registry before use.`;
+  } else {
+    summary = "All names matched bundled data.";
+  }
+  if (results.some(r => r.status === "possible_match")) {
+    summary += " Bloom filter matches may be false positives.";
+  }
+  const recommendation = `${summary} Package safety was not assessed.`;
+  const base = { file: file_path, ecosystem, trust_assessed: false };
 
   let result;
   switch (level) {
     case 'minimal':
       result = {
-        file: file_path,
-        ecosystem,
+        ...base,
         total: packages.length,
         hallucinated: hallucinated.length,
         legitimate: legitimate.length,
@@ -119,8 +116,7 @@ export async function scanPackages({ file_path, ecosystem, verbosity }) {
       break;
     case 'full':
       result = {
-        file: file_path,
-        ecosystem,
+        ...base,
         total_packages_found: packages.length,
         legitimate_count: legitimate.length,
         hallucinated_count: hallucinated.length,
@@ -135,9 +131,9 @@ export async function scanPackages({ file_path, ecosystem, verbosity }) {
     case 'compact':
     default:
       result = {
-        file: file_path,
-        ecosystem,
+        ...base,
         total_packages_found: packages.length,
+        unknown_count: unknown.length,
         hallucinated_count: hallucinated.length,
         hallucinated_packages: hallucinated.map(r => r.package),
         legitimate_count: legitimate.length,

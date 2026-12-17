@@ -113,7 +113,7 @@ server.tool(
 // Register check_package tool
 server.tool(
   "check_package",
-  "Check if a package name is legitimate or potentially hallucinated (AI-invented)",
+  "Look up one name in bundled package data. A match does not establish package safety or publisher trust.",
   checkPackageSchema,
   checkPackage
 );
@@ -121,7 +121,7 @@ server.tool(
 // Register scan_packages tool
 server.tool(
   "scan_packages",
-  "Scan code for package imports and check for hallucinated (AI-invented) packages. Use verbosity='minimal' for counts, 'compact' (default) for flagged packages, 'full' for all details.",
+  "Compare imported names with bundled package data. Use verbosity='minimal' for counts, 'compact' (default) for missing names, 'full' for lookup sources. Package safety is not assessed.",
   scanPackagesSchema,
   scanPackages
 );
@@ -138,7 +138,7 @@ server.tool(
         type: "text",
         text: JSON.stringify({
           ...stats,
-          usage: "Use check_package or scan_packages to detect hallucinated packages"
+          usage: "Use check_package or scan_packages to look up names in bundled data"
         }, null, 2)
       }]
     };
@@ -168,7 +168,7 @@ server.tool(
 // Register scan_project tool
 server.tool(
   "scan_project",
-  "Scan an entire directory for security vulnerabilities with .gitignore support and security grading. Use verbosity='minimal' for grade + counts, 'compact' (default) for top issues, 'full' for all details.",
+  "Scan a directory with .gitignore support. Returns scan_status and an A-F grade only for completed scans. Use verbosity='minimal' for counts, 'compact' (default) for top issues, 'full' for all details.",
   scanProjectSchema,
   scanProject
 );
@@ -192,7 +192,7 @@ server.tool(
 // Register scan_mcp_server tool
 server.tool(
   "scan_mcp_server",
-  "Scan an MCP server's source code for security vulnerabilities: overly broad permissions, missing input validation, data exfiltration, insecure patterns. Returns grade (A-F) and recommendations.",
+  "Review local MCP server source (.js, .ts, .py) and optionally server.json. Returns scan_status and an A-F grade only for completed scans.",
   scanMcpServerSchema,
   scanMcpServer
 );
@@ -287,7 +287,7 @@ server.tool(
 
 server.tool(
   "sbom_check_hallucinations",
-  "Check all packages in an SBOM against official registries to detect hallucinated (AI-invented) package names. Supports npm, pypi, rubygems, dart, perl, raku, crates. Go/Java marked as unsupported.",
+  "Compare SBOM package names with bundled data. Reports missing names and unsupported lookups separately. Package safety is not assessed.",
   sbomHallucinationsSchema,
   sbomCheckHallucinations
 );
@@ -356,6 +356,9 @@ const cliArgs = process.argv.slice(2);
       console.error(`  Error: ${err.message}\n`);
       process.exit(1);
     }
+  } else if (cliArgs[0] === 'claude-hook') {
+    const { runClaudeHook } = await import('./src/cli/claude-hook.js');
+    await runClaudeHook();
   } else if (cliArgs[0] === 'init-hooks') {
     try {
       await runInitHooks(cliArgs.slice(1));
@@ -366,8 +369,8 @@ const cliArgs = process.argv.slice(2);
     }
   } else if (cliArgs[0] === 'report') {
     try {
-      await runReport(cliArgs.slice(1));
-      process.exit(0);
+      const report = await runReport(cliArgs.slice(1));
+      process.exit(report?.grade === null ? 2 : 0);
     } catch (err) {
       console.error(`  Error: ${err.message}\n`);
       process.exit(1);
@@ -408,7 +411,9 @@ const cliArgs = process.argv.slice(2);
   scanSecurity({ file_path: filePath, verbosity, output_format: outputFormat }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
-    process.exit(output.issues_count > 0 || output.total > 0 ? 1 : 0);
+    const status = output.scan_status ?? output.runs?.[0]?.properties?.scan_status;
+    if (output.error || output.skipped || (status && status !== 'complete')) process.exit(2);
+    process.exit(output.issues_count > 0 || output.total > 0 || output.runs?.[0]?.results?.length > 0 ? 1 : 0);
   }).catch(err => {
     console.error(JSON.stringify({ error: err.message }));
     process.exit(1);
@@ -427,6 +432,7 @@ const cliArgs = process.argv.slice(2);
   checkPackage({ package_name: packageName, ecosystem }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
+    if (output.error || output.status === 'unknown') process.exit(2);
     process.exit(output.legitimate ? 0 : 1);
   }).catch(err => {
     console.error(JSON.stringify({ error: err.message }));
@@ -448,7 +454,8 @@ const cliArgs = process.argv.slice(2);
   scanPackages({ file_path: filePath, ecosystem, verbosity }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
-    process.exit(output.hallucinated_count > 0 ? 1 : 0);
+    if (output.error || (output.unknown_count ?? output.unknown) > 0) process.exit(2);
+    process.exit((output.hallucinated_count ?? output.hallucinated) > 0 ? 1 : 0);
   }).catch(err => {
     console.error(JSON.stringify({ error: err.message }));
     process.exit(1);
@@ -473,6 +480,7 @@ const cliArgs = process.argv.slice(2);
   scanProject({ directory_path: dirPath, recursive, diff_only: diffOnly, cross_file: crossFile, include_patterns: includePatterns, exclude_patterns: excludePatterns, verbosity }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
+    if (output.error || output.grade === null) process.exit(2);
     const total = output.issues_count || output.total || 0;
     process.exit(total > 0 ? 1 : 0);
   }).catch(err => {
@@ -536,6 +544,7 @@ const cliArgs = process.argv.slice(2);
   scanMcpServer({ server_path: serverPath, verbosity, manifest, update_baseline }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
+    if (output.error || output.grade === null) process.exit(2);
     process.exit(output.findings_count > 0 ? 1 : 0);
   }).catch(err => {
     console.error(JSON.stringify({ error: err.message }));
@@ -646,6 +655,7 @@ const cliArgs = process.argv.slice(2);
   sbomCheckHallucinations({ directory_path: dirPath, verbosity }).then(result => {
     const output = JSON.parse(result.content[0].text);
     console.log(JSON.stringify(output, null, 2));
+    if (output.error) process.exit(2);
     process.exit(output.hallucinated_count > 0 ? 1 : 0);
   }).catch(err => {
     console.error(JSON.stringify({ error: err.message }));
@@ -700,7 +710,7 @@ const cliArgs = process.argv.slice(2);
   console.log('  Commands:');
   console.log('    init [client]        Set up MCP config for a client');
   console.log('    init-ci [provider]   Install CI workflow template (github)');
-  console.log('    init-hooks           Install Claude Code hooks for auto-scanning');
+  console.log('    init-hooks           Check edited text for prompt risks in Claude Code [--with-prompt-guard for Bash]');
   console.log('    doctor [--fix]       Check environment & client configs');
   console.log('    quickstart [--client claude-code] [--json] Recommend repo-specific first commands');
   console.log('    share-kit [--client claude-code] [--json] [--scan-result file] [--output file] Generate public launch copy');
@@ -714,8 +724,8 @@ const cliArgs = process.argv.slice(2);
   console.log('    scan-security <file> Scan file for vulnerabilities');
   console.log('    scan-skill <path>    Scan OpenClaw skill for security threats [--baseline]');
   console.log('    scan-clawhub         Batch scan all ClawHub skills and generate report');
-  console.log('    check-package <n> <e> Check if package exists in ecosystem');
-  console.log('    scan-packages <f> <e> Scan file imports for hallucinated packages');
+  console.log('    check-package <n> <e> Look up a name in bundled package data');
+  console.log('    scan-packages <f> <e> Compare imports with bundled package data');
   console.log('    scan-project <dir>   Scan directory for vulnerabilities with grading');
   console.log('    scan-diff [base] [target] Scan git diff for new vulnerabilities');
   console.log('    scan-mcp <path>      Scan MCP server source for security issues [--manifest] [--update-baseline]');
@@ -725,7 +735,7 @@ const cliArgs = process.argv.slice(2);
   console.log('  SBOM / Supply Chain:');
   console.log('    sbom-generate <dir>  Generate CycloneDX SBOM [--save] [--output <path>]');
   console.log('    sbom-vulnerabilities <dir> Scan SBOM against OSV.dev [--sbom-path <path>]');
-  console.log('    sbom-check-hallucinations <dir> Check SBOM packages against registries');
+  console.log('    sbom-check-hallucinations <dir> Look up SBOM names in bundled data');
   console.log('    sbom-diff <dir>      Compare SBOM against baseline [--save-baseline]');
   console.log('    sbom-report <dir>    Generate SBOM audit report [--format html|json]\n');
   console.log('    (no args)            Start MCP server on stdio\n');

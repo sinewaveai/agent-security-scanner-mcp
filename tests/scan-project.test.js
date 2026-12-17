@@ -77,7 +77,9 @@ describe('scan-project module', () => {
     const result = await scanProject({ directory_path: process.cwd(), recursive: false, include_patterns: ['**/*.xyz'], verbosity: 'minimal' });
     const output = JSON.parse(result.content[0].text);
     expect(output.files_scanned).toBe(0);
-    expect(output.grade).toBe('A');
+    expect(output.grade).toBeNull();
+    expect(output.scan_status).toBe('not_scanned');
+    expect(output.policy_passed).toBe(false);
   });
 });
 

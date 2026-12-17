@@ -1,8 +1,9 @@
 // src/tools/scan-mcp.js
 import { z } from "zod";
 import { createHash } from "crypto";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "fs";
 import { join, resolve, relative, extname, basename } from "path";
+import { summarizeCoverage } from "../lib/scan-coverage.js";
 
 export const scanMcpServerSchema = {
   server_path: z.string().describe("Path to MCP server directory or entry file"),
@@ -534,27 +535,9 @@ const MCP_SECURITY_RULES = [
 // File collection
 // ============================================================
 
-function collectFiles(serverPath) {
-  const resolvedPath = resolve(serverPath);
-
-  if (!existsSync(resolvedPath)) {
-    return [];
-  }
-
-  let stat;
-  try {
-    stat = statSync(resolvedPath);
-  } catch {
-    return [];
-  }
-
-  // If a single file is provided, return it directly
+function collectFiles(resolvedPath, stat, errors) {
   if (stat.isFile()) {
-    const ext = extname(resolvedPath).toLowerCase();
-    if (SCANNABLE_EXTENSIONS.has(ext)) {
-      return [resolvedPath];
-    }
-    return [];
+    return SCANNABLE_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) ? [resolvedPath] : [];
   }
 
   // Walk the directory
@@ -564,7 +547,8 @@ function collectFiles(serverPath) {
     let entries;
     try {
       entries = readdirSync(dir);
-    } catch {
+    } catch (error) {
+      errors.push({ path: relative(resolvedPath, dir) || '.', reason: error.code || 'Directory read failed' });
       return;
     }
 
@@ -575,7 +559,8 @@ function collectFiles(serverPath) {
       let entryStat;
       try {
         entryStat = statSync(fullPath);
-      } catch {
+      } catch (error) {
+        errors.push({ path: relative(resolvedPath, fullPath), reason: error.code || 'Unable to inspect entry' });
         continue;
       }
 
@@ -664,7 +649,7 @@ function scanFileContent(filePath, content) {
 // ============================================================
 
 function calculateGrade(findings, filesScanned) {
-  if (filesScanned === 0) return 'A';
+  if (filesScanned === 0) return null;
 
   const errorCount = findings.filter(f => f.severity === 'ERROR').length;
   const warningCount = findings.filter(f => f.severity === 'WARNING').length;
@@ -682,7 +667,7 @@ function calculateGrade(findings, filesScanned) {
 // Recommendations generator
 // ============================================================
 
-function generateRecommendations(findings) {
+function generateRecommendations(findings, grade) {
   const recommendations = [];
   const categories = new Set(findings.map(f => f.category));
 
@@ -743,7 +728,7 @@ function generateRecommendations(findings) {
     recommendations.push('Tool descriptions must not direct the LLM to invoke other tools or claim execution priority. This is a cross-tool manipulation attack that can chain tool calls without user consent.');
   }
 
-  if (recommendations.length === 0) {
+  if (recommendations.length === 0 && grade !== null) {
     recommendations.push('No critical issues found. Continue following security best practices.');
   }
 
@@ -754,32 +739,27 @@ function generateRecommendations(findings) {
 // Verbosity formatters
 // ============================================================
 
-function formatMinimal(serverPath, filesScanned, findings, grade) {
+function formatMinimal(summary, findings) {
+  const { files_scanned: filesScanned, grade } = summary;
   const bySeverity = { ERROR: 0, WARNING: 0, INFO: 0 };
   findings.forEach(f => bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1);
 
   return {
-    server_path: serverPath,
-    files_scanned: filesScanned,
-    grade,
-    findings_count: findings.length,
+    ...summary,
     critical: bySeverity.ERROR,
     warning: bySeverity.WARNING,
     info: bySeverity.INFO,
-    message: findings.length > 0
+    message: summary.message || (findings.length > 0
       ? `Found ${findings.length} issue(s) across ${filesScanned} files. Grade: ${grade}`
-      : `No issues found in ${filesScanned} files. Grade: ${grade}`
+      : `No issues found in ${filesScanned} files. Grade: ${grade}`)
   };
 }
 
-function formatCompact(serverPath, filesScanned, findings, grade) {
-  const recommendations = generateRecommendations(findings);
+function formatCompact(summary, findings) {
+  const recommendations = generateRecommendations(findings, summary.grade);
 
   return {
-    server_path: serverPath,
-    files_scanned: filesScanned,
-    grade,
-    findings_count: findings.length,
+    ...summary,
     findings: findings.map(f => ({
       rule: f.rule,
       severity: f.severity,
@@ -791,7 +771,7 @@ function formatCompact(serverPath, filesScanned, findings, grade) {
   };
 }
 
-function formatFull(serverPath, filesScanned, findings, grade, scannedFiles) {
+function formatFull(summary, findings, scannedFiles) {
   const bySeverity = { ERROR: 0, WARNING: 0, INFO: 0 };
   findings.forEach(f => bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1);
 
@@ -806,13 +786,10 @@ function formatFull(serverPath, filesScanned, findings, grade, scannedFiles) {
     byFile[rel] = (byFile[rel] || 0) + 1;
   });
 
-  const recommendations = generateRecommendations(findings);
+  const recommendations = generateRecommendations(findings, summary.grade);
 
   return {
-    server_path: serverPath,
-    files_scanned: filesScanned,
-    grade,
-    findings_count: findings.length,
+    ...summary,
     by_severity: bySeverity,
     by_category: byCategory,
     by_file: byFile,
@@ -842,13 +819,7 @@ function hashTool(tool) {
     .digest('hex');
 }
 
-function buildBaseline(manifestPath) {
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'));
-  } catch {
-    return null;
-  }
+function buildBaseline(manifest) {
   const hashes = {};
   for (const tool of (manifest.tools || [])) {
     hashes[tool.name] = hashTool(tool);
@@ -861,21 +832,21 @@ function writeBaseline(serverDir, hashes) {
   writeFileSync(baselinePath, JSON.stringify({ version: 1, tools: hashes }, null, 2), 'utf-8');
 }
 
-function checkRugPull(manifestPath, serverDir) {
+function checkRugPull(manifest, serverDir, errors) {
   const baselinePath = join(serverDir, BASELINE_FILENAME);
-  if (!existsSync(baselinePath)) return []; // no baseline yet
-
   let baseline;
   try {
     baseline = JSON.parse(readFileSync(baselinePath, 'utf-8'));
-  } catch {
+    if (!baseline?.tools || typeof baseline.tools !== 'object' || Array.isArray(baseline.tools)) {
+      throw new Error('Invalid baseline');
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push({ path: BASELINE_FILENAME, reason: error.code || 'Invalid baseline' });
     return [];
   }
 
-  const current = buildBaseline(manifestPath);
-  if (!current) return [];
-
-  const baselineHashes = baseline.tools || {};
+  const current = buildBaseline(manifest);
+  const baselineHashes = baseline.tools;
   const findings = [];
 
   for (const [name, hash] of Object.entries(current)) {
@@ -1057,21 +1028,65 @@ function checkCrossToolManipulation(tools, manifestPath) {
 // Manifest scanning (server.json)
 // ============================================================
 
-function scanManifest(manifestPath) {
-  let raw;
-  try {
-    raw = readFileSync(manifestPath, 'utf-8');
-  } catch {
-    return [];
-  }
-
+// Read the manifest once so the findings, baseline and coverage refer to the same input.
+function processManifest(serverDir, updateBaseline, findings, errors) {
+  const path = 'server.json';
   let manifest;
   try {
-    manifest = JSON.parse(raw);
-  } catch {
-    return [{ rule: 'mcp.manifest-parse-error', severity: 'WARNING', category: 'manifest', message: 'server.json is not valid JSON.', file: manifestPath, line: 1, match: '' }];
+    manifest = JSON.parse(readFileSync(join(serverDir, path), 'utf-8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      if (updateBaseline) errors.push({ path, reason: 'Cannot update baseline without server.json' });
+      return 'missing';
+    }
+    if (error instanceof SyntaxError) {
+      findings.push({ rule: 'mcp.manifest-parse-error', severity: 'WARNING', category: 'manifest', message: 'server.json is not valid JSON.', file: path, line: 1, match: '' });
+    }
+    errors.push({ path, reason: error.code || 'Invalid JSON' });
+    return 'error';
   }
 
+  const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const tools = manifest?.tools;
+  if (!isObject(manifest) || (tools !== undefined && !(Array.isArray(tools) && tools.every(isObject)))) {
+    errors.push({ path, reason: 'Invalid manifest structure' });
+    return 'error';
+  }
+
+  // An arbitrary JSON object (e.g. an agent config) may have no fields the manifest scan reads.
+  const metadata = [manifest.name, manifest.title, manifest.description,
+    manifest.repository?.url ?? manifest.repository, manifest.websiteUrl?.url ?? manifest.websiteUrl];
+  const nonblank = value => typeof value === 'string' && value.trim();
+  const hasInput = tools?.length
+    ? tools.some(tool => nonblank(tool.name) || nonblank(tool.description) || isObject(tool.inputSchema))
+    : metadata.some(nonblank);
+  if (!hasInput) {
+    errors.push({ path, reason: 'No supported manifest fields to scan' });
+    // An empty tools list can still represent removals from a saved baseline.
+    if (tools && !updateBaseline) findings.push(...checkRugPull(manifest, serverDir, errors));
+    return 'error';
+  }
+
+  try {
+    findings.push(...scanManifest(path, manifest));
+  } catch {
+    errors.push({ path, reason: 'Unable to process manifest fields' });
+    return 'error';
+  }
+
+  if (updateBaseline) {
+    try {
+      writeBaseline(serverDir, buildBaseline(manifest));
+    } catch (error) {
+      errors.push({ path: BASELINE_FILENAME, reason: error.code || 'Baseline write failed' });
+    }
+  } else {
+    findings.push(...checkRugPull(manifest, serverDir, errors));
+  }
+  return 'scanned';
+}
+
+function scanManifest(manifestPath, manifest) {
   const findings = [];
   const tools = manifest.tools || [];
 
@@ -1173,76 +1188,43 @@ function scanManifest(manifestPath) {
 export async function scanMcpServer({ server_path, verbosity, manifest, update_baseline }) {
   const resolvedPath = resolve(server_path);
 
-  if (!existsSync(resolvedPath)) {
-    return {
-      content: [{ type: "text", text: JSON.stringify({ error: "Server path not found", server_path }) }]
-    };
-  }
-
-  // Compute once; used in multiple places below
-  const isDir = statSync(resolvedPath).isDirectory();
-
-  // Collect files to scan
-  const files = collectFiles(resolvedPath);
-
-  if (files.length === 0 && !manifest) {
+  let stat;
+  try {
+    stat = statSync(resolvedPath);
+  } catch (error) {
+    const reason = error.code === 'ENOENT' ? 'Server path not found' : 'Cannot access server path';
     return {
       content: [{ type: "text", text: JSON.stringify({
-        server_path: resolvedPath,
-        files_scanned: 0,
-        grade: 'A',
-        findings_count: 0,
-        message: "No scannable files (.js, .ts, .py) found at the given path."
+        error: reason, server_path, grade: null,
+        ...summarizeCoverage({ filesScanned: 0, errors: [{ path: server_path, reason: error.code || reason }] })
       }) }]
     };
   }
 
-  // Scan each file
+  const basePath = stat.isDirectory() ? resolvedPath : resolve(resolvedPath, '..');
+  const errors = [];
+  const files = collectFiles(resolvedPath, stat, errors);
+  const scannedFiles = [];
   const allFindings = [];
-
-  // Manifest scan (server.json) — when manifest:true is passed
+  let manifestStatus;
   if (manifest) {
-    const serverDir = isDir ? resolvedPath : resolve(resolvedPath, '..');
-    const manifestPath = join(serverDir, 'server.json');
-    if (existsSync(manifestPath)) {
-      // Update baseline if requested (do this BEFORE checking for rug pull)
-      if (update_baseline) {
-        const hashes = buildBaseline(manifestPath);
-        if (hashes) writeBaseline(serverDir, hashes);
-      }
-
-      const manifestFindings = scanManifest(manifestPath);
-      // Relativize manifest finding paths
-      for (const f of manifestFindings) {
-        f.file = relative(serverDir, f.file) || basename(f.file);
-      }
-      allFindings.push(...manifestFindings);
-
-      // Rug pull check (only when NOT writing baseline)
-      if (!update_baseline) {
-        const rugPullFindings = checkRugPull(manifestPath, serverDir);
-        // BASELINE_FILENAME is already relative, no need to relativize
-        allFindings.push(...rugPullFindings);
-      }
-    }
+    manifestStatus = processManifest(basePath, update_baseline, allFindings, errors);
+    if (manifestStatus === 'scanned') scannedFiles.push('server.json');
   }
 
   for (const filePath of files) {
+    const file = relative(basePath, filePath) || basename(filePath);
     let content;
     try {
       content = readFileSync(filePath, 'utf-8');
-    } catch {
+    } catch (error) {
+      errors.push({ path: file, reason: error.code || 'File read failed' });
       continue;
     }
 
     const fileFindings = scanFileContent(filePath, content);
-
-    // Convert absolute paths to relative for output readability
-    const basePath = isDir ? resolvedPath : resolve(resolvedPath, '..');
-    for (const finding of fileFindings) {
-      finding.file = relative(basePath, finding.file) || basename(finding.file);
-    }
-
+    scannedFiles.push(file);
+    for (const finding of fileFindings) finding.file = file;
     allFindings.push(...fileFindings);
   }
 
@@ -1259,26 +1241,35 @@ export async function scanMcpServer({ server_path, verbosity, manifest, update_b
   const severityOrder = { ERROR: 0, WARNING: 1, INFO: 2 };
   dedupedFindings.sort((a, b) => (severityOrder[a.severity] ?? 2) - (severityOrder[b.severity] ?? 2));
 
-  // When manifest-only scan has findings, count it as 1 "file" for grading purposes
-  const effectiveFilesScanned = files.length + (manifest && dedupedFindings.length > 0 ? 1 : 0);
-  const grade = calculateGrade(dedupedFindings, effectiveFilesScanned);
-  const level = verbosity || 'compact';
-
-  // Relativize scanned file list
-  const basePath = isDir ? resolvedPath : resolve(resolvedPath, '..');
-  const scannedFiles = files.map(f => relative(basePath, f) || basename(f));
+  const coverage = summarizeCoverage({
+    filesScanned: scannedFiles.length,
+    errors,
+    emptyMessage: manifestStatus === 'missing'
+      ? 'No supported source files (.js, .ts, .py) or server.json found. No grade assigned.'
+      : 'No supported source files (.js, .ts, .py) found. No grade assigned.'
+  });
+  const summary = {
+    server_path: resolvedPath,
+    ...coverage,
+    manifest_status: manifestStatus,
+    grade: coverage.scan_status === 'complete' ? calculateGrade(dedupedFindings, scannedFiles.length) : null,
+    findings_count: dedupedFindings.length
+  };
+  if (manifestStatus === 'scanned' && scannedFiles.length === 1 && summary.grade !== null) {
+    summary.message = 'Only server.json was scanned. The grade applies to the manifest alone.';
+  }
 
   let result;
-  switch (level) {
+  switch (verbosity) {
     case 'minimal':
-      result = formatMinimal(resolvedPath, effectiveFilesScanned, dedupedFindings, grade);
+      result = formatMinimal(summary, dedupedFindings);
       break;
     case 'full':
-      result = formatFull(resolvedPath, effectiveFilesScanned, dedupedFindings, grade, scannedFiles);
+      result = formatFull(summary, dedupedFindings, scannedFiles);
       break;
     case 'compact':
     default:
-      result = formatCompact(resolvedPath, effectiveFilesScanned, dedupedFindings, grade);
+      result = formatCompact(summary, dedupedFindings);
   }
 
   return {

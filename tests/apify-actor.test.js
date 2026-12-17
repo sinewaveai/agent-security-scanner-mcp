@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as security from '../src/tools/scan-security.js';
 
 import {
   createSarif,
@@ -180,6 +181,82 @@ describe('Apify Actor wrapper', () => {
       });
     } finally {
       await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Apify scan coverage', () => {
+  it.each(['repository', 'mcpServer'])('withholds both scores for an empty %s', async (kind) => {
+    const path = await mkdtemp(join(tmpdir(), 'apify-empty-'));
+    try {
+      const source = { kind, path };
+      const scannerOutput = await runScanner(source);
+      const summary = createSummary({ input: { target: kind }, scannerOutput, findings: [], source });
+      expect(summary).toMatchObject({
+        grade: null, postureScore: null, scanStatus: 'not_scanned', filesScanned: 0
+      });
+      expect(summary.scanMessage).toContain('No grade assigned');
+      if (kind === 'mcpServer') expect(summary.manifestStatus).toBe('missing');
+    } finally {
+      await rm(path, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['complete', true],
+    ['partial', false],
+    ['not_scanned', false]
+  ])('reports %s execution in SARIF', (status, expected) => {
+    const sarif = createSarif([], status);
+    expect(sarif.runs[0].invocations[0].executionSuccessful).toBe(expected);
+  });
+
+  it('does not score a skipped inline file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'apify-oversized-'));
+    try {
+      const source = { kind: 'code', path: join(dir, 'example.js') };
+      await writeFile(source.path, ' '.repeat(1024 * 1024 + 1));
+      const scannerOutput = await runScanner(source);
+      const summary = createSummary({ input: { target: 'code' }, scannerOutput, findings: [], source });
+      expect(summary).toMatchObject({ scanStatus: 'not_scanned', filesScanned: 0, postureScore: null });
+      expect(summary.scanMessage).toContain('too large');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['complete', 100],
+    ['partial', null]
+  ])('counts a processed inline file with %s status', async (status, score) => {
+    const source = { kind: 'code', path: 'example.js' };
+    const spy = vi.spyOn(security, 'scanSecurity').mockResolvedValue({
+      content: [{ type: 'text', text: JSON.stringify({ scan_status: status, issues: [] }) }]
+    });
+    try {
+      const scannerOutput = await runScanner(source);
+      const summary = createSummary({ input: { target: 'code' }, scannerOutput, findings: [], source });
+      expect(summary).toMatchObject({ scanStatus: status, filesScanned: 1, postureScore: score });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('distinguishes an exact file limit from a truncated scan', async () => {
+    const path = await mkdtemp(join(tmpdir(), 'apify-limit-'));
+    const source = { kind: 'repository', path, options: { maxRepositoryFiles: 1, repositoryScanMode: 'quick' } };
+    try {
+      await writeFile(join(path, 'a.js'), 'export const a = 1;');
+      expect(await runScanner(source)).toMatchObject({ grade: 'A', scan_status: 'complete', capped: false });
+      await writeFile(join(path, 'b.js'), 'export const b = 2;');
+      const scannerOutput = await runScanner(source);
+      expect(scannerOutput).toMatchObject({
+        scan_status: 'partial', capped: true, grade: null, files_scanned: 1, scanned_files: ['a.js']
+      });
+      const summary = createSummary({ input: { target: 'repository' }, scannerOutput, findings: [], source });
+      expect(summary.postureScore).toBeNull();
+    } finally {
+      await rm(path, { recursive: true, force: true });
     }
   });
 });

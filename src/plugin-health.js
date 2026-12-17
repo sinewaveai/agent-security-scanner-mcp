@@ -1,6 +1,7 @@
 // src/plugin-health.js — Plugin health check endpoint
 
 import { getDaemonClient } from './daemon-client.js';
+import { isSemanticAnalysisAvailable } from './semantic-integration.js';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -37,6 +38,7 @@ export async function getHealthStatus() {
   return {
     name: 'agent-security-scanner-mcp',
     version,
+    semantic_status: isSemanticAnalysisAvailable() ? 'available' : 'unavailable',
     daemon: daemonHealth ? {
       status: 'running',
       pid: daemonHealth.pid,

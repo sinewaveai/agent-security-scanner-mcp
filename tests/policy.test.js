@@ -83,6 +83,12 @@ describe('evaluatePolicy', () => {
     expect(result.violations.some(v => v.includes('max_warning'))).toBe(true);
   });
 
+  it('cannot pass a grade requirement without a grade', () => {
+    const result = evaluatePolicy({ grade: null }, { policy: { required_grade: 'F' } });
+    expect(result.passed).toBe(false);
+    expect(result.violations[0]).toContain('required_grade');
+  });
+
   it('should block grade C when required_grade is B', () => {
     const scanResult = { grade: 'C', by_severity: { error: 1, warning: 2, info: 0 }, issues_count: 3 };
     const config = {

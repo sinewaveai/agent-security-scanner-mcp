@@ -5,7 +5,7 @@ import { join, resolve, relative, extname, basename } from "path";
 import { execFileSync } from "child_process";
 import { scanSecurity } from './scan-security.js';
 import { matchGlob, loadConfig, shouldExcludeFile, evaluatePolicy } from '../config.js';
-import { detectLanguage } from '../utils.js';
+import { summarizeCoverage } from '../lib/scan-coverage.js';
 
 export const scanProjectSchema = {
   directory_path: z.string().describe("Path to the directory to scan"),
@@ -75,7 +75,7 @@ function isGitignored(filePath, patterns) {
 }
 
 // Recursively walk a directory, respecting exclusions
-function walkDirectory(dirPath, options = {}) {
+function walkDirectory(dirPath, errors, options = {}) {
   const { recursive = true, includePatterns = [], excludePatterns = [], gitignorePatterns = [], config } = options;
   const files = [];
 
@@ -83,7 +83,8 @@ function walkDirectory(dirPath, options = {}) {
     let entries;
     try {
       entries = readdirSync(currentDir);
-    } catch {
+    } catch (err) {
+      errors.push({ path: relative(dirPath, currentDir) || '.', reason: err.code || 'Cannot read directory' });
       return;
     }
 
@@ -94,7 +95,8 @@ function walkDirectory(dirPath, options = {}) {
       let stat;
       try {
         stat = statSync(fullPath);
-      } catch {
+      } catch (err) {
+        errors.push({ path: relativePath, reason: err.code || 'Cannot read file metadata' });
         continue;
       }
 
@@ -143,7 +145,7 @@ function walkDirectory(dirPath, options = {}) {
 }
 
 // Get git-changed files in a directory
-function getGitChangedFiles(dirPath) {
+function getGitChangedFiles(dirPath, errors) {
   try {
     const output = execFileSync('git', ['diff', '--name-only', 'HEAD'], {
       cwd: dirPath, encoding: 'utf-8', timeout: 10000
@@ -157,13 +159,13 @@ function getGitChangedFiles(dirPath) {
       .filter(f => existsSync(f));
     return [...new Set(allFiles)];
   } catch {
+    errors.push({ path: '.', reason: 'Could not list changed files with Git' });
     return [];
   }
 }
 
 // Calculate security grade based on findings
 function calculateGrade(totalIssues, totalFiles, errorCount) {
-  if (totalFiles === 0) return 'A';
   const density = totalIssues / totalFiles;
 
   if (errorCount === 0 && density === 0) return 'A';
@@ -178,7 +180,9 @@ export async function scanProject({ directory_path, recursive, include_patterns,
 
   if (!existsSync(dirPath)) {
     return {
-      content: [{ type: "text", text: JSON.stringify({ error: "Directory not found" }) }]
+      content: [{ type: "text", text: JSON.stringify({
+        error: "Directory not found", scan_status: 'not_scanned', files_scanned: 0, grade: null
+      }) }]
     };
   }
 
@@ -187,11 +191,12 @@ export async function scanProject({ directory_path, recursive, include_patterns,
   const gitignorePatterns = parseGitignore(dirPath);
 
   // Get files to scan
+  const errors = [];
   let files;
   if (diff_only) {
-    files = getGitChangedFiles(dirPath);
+    files = getGitChangedFiles(dirPath, errors);
   } else {
-    files = walkDirectory(dirPath, {
+    files = walkDirectory(dirPath, errors, {
       recursive: recursive !== false,
       includePatterns: include_patterns || [],
       excludePatterns: exclude_patterns || [],
@@ -207,43 +212,50 @@ export async function scanProject({ directory_path, recursive, include_patterns,
     return SCANNABLE_EXTENSIONS.has(ext) || base === 'dockerfile';
   });
 
-  if (files.length === 0) {
-    return {
-      content: [{ type: "text", text: JSON.stringify({
-        directory: dirPath,
-        message: "No scannable files found",
-        files_scanned: 0,
-        grade: 'A'
-      }) }]
-    };
-  }
-
   // Scan each file
+  const scannedFiles = [];
+  const semanticStatus = {};
   const allIssues = [];
   const byFile = {};
   const bySeverity = { error: 0, warning: 0, info: 0 };
   const byCategory = {};
 
   for (const filePath of files) {
-    const result = await scanSecurity({ file_path: filePath, verbosity: 'full' });
-    const parsed = JSON.parse(result.content[0].text);
+    const relativePath = relative(dirPath, filePath);
+    let parsed;
+    try {
+      const result = await scanSecurity({ file_path: filePath, verbosity: 'full' });
+      parsed = JSON.parse(result.content[0].text);
+    } catch (err) {
+      errors.push({ path: relativePath, reason: err.message });
+      continue;
+    }
+    if (parsed?.error || parsed?.skipped || parsed?.scan_status === 'not_scanned' || !Array.isArray(parsed?.issues)) {
+      errors.push({ path: relativePath, reason: parsed?.error || parsed?.message || 'Invalid file result' });
+      continue;
+    }
+    scannedFiles.push(relativePath);
+    if (parsed.semantic_status) {
+      semanticStatus[parsed.semantic_status] = (semanticStatus[parsed.semantic_status] || 0) + 1;
+    }
+    if (parsed.scan_status === 'partial') {
+      errors.push({ path: relativePath, reason: parsed.message || 'Incomplete file result' });
+    }
+    byFile[relativePath] = parsed.issues.length;
 
-    if (parsed.issues && Array.isArray(parsed.issues)) {
-      const relativePath = relative(dirPath, filePath);
-      byFile[relativePath] = parsed.issues.length;
-
-      for (const issue of parsed.issues) {
-        allIssues.push({ ...issue, file: relativePath });
-        bySeverity[issue.severity] = (bySeverity[issue.severity] || 0) + 1;
-        const category = issue.ruleId?.split('.')[0] || 'other';
-        byCategory[category] = (byCategory[category] || 0) + 1;
-      }
+    for (const issue of parsed.issues) {
+      allIssues.push({ ...issue, file: relativePath });
+      bySeverity[issue.severity] = (bySeverity[issue.severity] || 0) + 1;
+      const category = issue.ruleId?.split('.')[0] || 'other';
+      byCategory[category] = (byCategory[category] || 0) + 1;
     }
   }
 
   // Cross-file taint analysis (opt-in, max 50 files)
   let crossFileIssues = [];
-  if (cross_file && files.length <= 50) {
+  if (cross_file && files.length > 50) {
+    errors.push({ path: '.', reason: 'Cross-file analysis skipped above the 50-file limit' });
+  } else if (cross_file && files.length > 0) {
     try {
       const { runCrossFileAnalyzerAsync } = await import('../utils.js');
       if (typeof runCrossFileAnalyzerAsync === 'function') {
@@ -258,34 +270,41 @@ export async function scanProject({ directory_path, recursive, include_patterns,
         }
       }
     } catch {
-      // Cross-file analysis not available
+      errors.push({ path: '.', reason: 'Cross-file analysis unavailable' });
     }
   }
 
-  const grade = calculateGrade(allIssues.length, files.length, bySeverity.error);
+  const coverage = summarizeCoverage({
+    filesScanned: scannedFiles.length, errors, emptyMessage: 'No scannable files found. No grade assigned.'
+  });
+  const grade = coverage.scan_status === 'complete'
+    ? calculateGrade(allIssues.length, scannedFiles.length, bySeverity.error)
+    : null;
   const level = verbosity || 'compact';
 
   // Evaluate policy
   const policyResult = evaluatePolicy(
-    { grade, by_severity: bySeverity, issues_count: allIssues.length },
+    { grade, scan_status: coverage.scan_status, by_severity: bySeverity, issues_count: allIssues.length },
     config
   );
+  const summary = {
+    directory: dirPath,
+    ...coverage,
+    grade,
+    semantic_status: Object.keys(semanticStatus).length ? semanticStatus : undefined,
+    policy_passed: policyResult.passed,
+    policy_violations: policyResult.violations.length > 0 ? policyResult.violations : undefined
+  };
 
   if (level === 'minimal') {
     return {
       content: [{ type: "text", text: JSON.stringify({
-        directory: dirPath,
-        files_scanned: files.length,
+        ...summary,
         total: allIssues.length,
         critical: bySeverity.error,
         warning: bySeverity.warning,
         info: bySeverity.info,
-        grade,
-        policy_passed: policyResult.passed,
-        policy_violations: policyResult.violations.length > 0 ? policyResult.violations : undefined,
-        message: allIssues.length > 0
-          ? `Found ${allIssues.length} issue(s) across ${files.length} files. Grade: ${grade}`
-          : `No issues found in ${files.length} files. Grade: ${grade}`
+        message: coverage.message || `Found ${allIssues.length} issue(s) across ${scannedFiles.length} files. Grade: ${grade}`
       }) }]
     };
   }
@@ -308,15 +327,11 @@ export async function scanProject({ directory_path, recursive, include_patterns,
 
     return {
       content: [{ type: "text", text: JSON.stringify({
-        directory: dirPath,
-        files_scanned: files.length,
+        ...summary,
         issues_count: allIssues.length,
-        grade,
         by_severity: bySeverity,
         by_category: byCategory,
         cross_file_issues: crossFileIssues.length > 0 ? crossFileIssues.length : undefined,
-        policy_passed: policyResult.passed,
-        policy_violations: policyResult.violations.length > 0 ? policyResult.violations : undefined,
         issues: topIssues
       }, null, 2) }]
     };
@@ -325,18 +340,14 @@ export async function scanProject({ directory_path, recursive, include_patterns,
   // full
   return {
     content: [{ type: "text", text: JSON.stringify({
-      directory: dirPath,
-      files_scanned: files.length,
+      ...summary,
       issues_count: allIssues.length,
-      grade,
       by_severity: bySeverity,
       by_category: byCategory,
       by_file: byFile,
       cross_file_issues: crossFileIssues.length > 0 ? crossFileIssues : undefined,
-      policy_passed: policyResult.passed,
-      policy_violations: policyResult.violations.length > 0 ? policyResult.violations : undefined,
       issues: allIssues,
-      scanned_files: files.map(f => relative(dirPath, f))
+      scanned_files: scannedFiles
     }, null, 2) }]
   };
 }

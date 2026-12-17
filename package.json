@@ -129,6 +129,7 @@
     "taint_analyzer.py",
     "requirements.txt",
     "rules/**",
+    "!rules/python/flask/security/audit/flask-url-for-external-true.yaml",
     "packages/**",
     "skills/**",
     "scripts/postinstall.js",

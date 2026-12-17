@@ -18,74 +18,54 @@ const __dirname = path.dirname(__filename);
  * Run semantic analysis on a file
  *
  * @param {string} filePath - Path to file to analyze
- * @param {object} options - Analysis options
- * @returns {Array} Semantic findings
+ * @returns {Array} Semantic findings. An empty array means analysis succeeded.
  */
-export async function runSemanticAnalysis(filePath, options = {}) {
-  try {
-    // Get AST from Python analyzer
-    const ast = await getASTFromPython(filePath);
+export async function runSemanticAnalysis(filePath) {
+  const ast = getASTFromPython(filePath);
 
-    if (!ast || ast.error) {
-      console.error(`[SEMANTIC] Failed to get AST: ${ast?.error || 'unknown error'}`);
-      return [];
-    }
+  // Determine language
+  const language = detectLanguage(filePath);
 
-    // Determine language
-    const language = detectLanguage(filePath);
+  // Run semantic analyzer
+  const analyzer = new SemanticAnalyzer(ast, language, filePath);
+  const findings = analyzer.analyze();
 
-    // Run semantic analyzer
-    const analyzer = new SemanticAnalyzer(ast, language, filePath);
-    const findings = analyzer.analyze();
-
-    // Convert findings to standard format
-    return findings.map(f => ({
-      ruleId: f.ruleId,
-      message: f.message,
-      line: extractLineNumber(f, ast),
-      column: 0,
-      length: 0,
-      severity: mapSeverity(f.severity),
-      confidence: (f.confidence ? String(f.confidence) : 'MEDIUM').toUpperCase(),
-      metadata: {
-        category: f.category,
-        engine: 'semantic',
-        ...f
-      },
-      engine: 'semantic'
-    }));
-
-  } catch (error) {
-    console.error(`[SEMANTIC] Analysis error: ${error.message}`);
-    return [];
-  }
+  // Convert findings to standard format
+  return findings.map(f => ({
+    ruleId: f.ruleId,
+    message: f.message,
+    line: extractLineNumber(f, ast),
+    column: 0,
+    length: 0,
+    severity: mapSeverity(f.severity),
+    confidence: (f.confidence ? String(f.confidence) : 'MEDIUM').toUpperCase(),
+    metadata: {
+      category: f.category,
+      engine: 'semantic',
+      ...f
+    },
+    engine: 'semantic'
+  }));
 }
 
-/**
- * Get AST from Python analyzer
- */
-async function getASTFromPython(filePath) {
-  try {
-    const pyCmd = resolvePythonCommand();
-    const analyzerPath = path.join(__dirname, '..', 'ast_parser.py');
+const parserPath = path.join(__dirname, '..', 'ast_parser.py');
 
-    // Call Python AST parser via the analyzer wrapper which outputs JSON
-    const result = execFileSync(pyCmd, [
-      ...pythonArgs(),
-      analyzerPath,
-      '--ast-only',
-      filePath
-    ], {
-      encoding: 'utf8',
-      maxBuffer: 10 * 1024 * 1024, // 10MB buffer
-      timeout: 30000 // 30s timeout
-    });
+function getASTFromPython(filePath) {
+  const result = execFileSync(resolvePythonCommand(), [
+    ...pythonArgs(), parserPath, '--ast-only', path.resolve(filePath)
+  ], {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: 30000,
+    cwd: path.dirname(parserPath)
+  });
 
-    return JSON.parse(result);
-  } catch (error) {
-    console.error(`[SEMANTIC] AST extraction failed: ${error.message}`);
-    return null;
+  const ast = JSON.parse(result);
+  if (!ast || ast.error || typeof ast.type !== 'string') {
+    throw new Error('Expected a JSON syntax tree from the parser');
   }
+  return ast;
 }
 
 /**
@@ -247,19 +227,9 @@ let _semanticAvailable = null;
 export function isSemanticAnalysisAvailable() {
   if (_semanticAvailable !== null) return _semanticAvailable;
   try {
-    const pyCmd = resolvePythonCommand();
-    // Verify that Python 3 exists AND tree-sitter can be imported, which is
-    // the actual prerequisite for AST extraction.  A bare "python --version"
-    // check was giving false positives on systems without tree-sitter.
-    execFileSync(pyCmd, [
-      ...pythonArgs(),
-      '-c',
-      'import tree_sitter; import ast_parser'
-    ], {
-      stdio: 'pipe',
-      timeout: 10000,
-      cwd: path.join(__dirname, '..')
-    });
+    // An import check alone cannot confirm the parser's JSON interface.
+    // Probe once using bundled source, independent of the user's input.
+    getASTFromPython(parserPath);
     _semanticAvailable = true;
   } catch {
     _semanticAvailable = false;

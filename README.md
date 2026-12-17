@@ -17,11 +17,13 @@ Run it before Claude Code, Cursor, Windsurf, Cline, OpenCode, or another agent t
 
 ## Copy-Paste Start
 
-Scan any repo and get an A-F agent security grade:
+Review the supported files in a repository and check the scan status.
 
 ```bash
 npx agent-security-scanner-mcp scan-project . --verbosity compact
 ```
+
+**Read `scan_status` before using a grade.** A completed scan grades only the inputs it processed. Partial and empty project or MCP scans return `grade: null`. The [coverage scorecard and improvement plan](./benchmarks/SCORECARD.md) explain the limits of the grades, rule inventory and published benchmarks.
 
 Install the scanner into your AI coding client:
 
@@ -122,6 +124,18 @@ npx agent-security-scanner-mcp init claude-code
 
 Then restart the client. Your agent can call the scanner as an MCP tool.
 
+### Claude Code prompt hooks
+
+Install the scanner in the project so the hook can run locally with `npx --no-install`. Preview the settings before installing.
+
+```bash
+npm install --save-dev agent-security-scanner-mcp
+npx agent-security-scanner-mcp init-hooks --dry-run --with-prompt-guard
+npx agent-security-scanner-mcp init-hooks --with-prompt-guard
+```
+
+The [Claude Code hooks](https://code.claude.com/docs/en/hooks) read event JSON from stdin. `PostToolUse` checks text inserted by Write, Edit or MultiEdit for prompt risks. It gives feedback after the edit and cannot undo it. It does not scan the complete source file. `--with-prompt-guard` also checks proposed Bash commands before execution. A BLOCK decision denies the command. Other decisions leave normal Claude Code permissions in place. Restart Claude Code after installation.
+
 ## Agent Playbook
 
 Paste this into an agent task when you want it to work safely:
@@ -156,8 +170,10 @@ npx agent-security-scanner-mcp scan-mcp ./path/to/mcp-server --verbosity compact
 
 ```bash
 npx agent-security-scanner-mcp check-package express npm
-npx agent-security-scanner-mcp scan-packages ./package.json npm --verbosity compact
+npx agent-security-scanner-mcp scan-packages ./src/app.ts npm --verbosity compact
 ```
+
+These commands look up names in bundled data. Check the current registry, publisher and package contents separately. A Bloom filter can return a false positive. The compatibility field `legitimate` only describes a local name match. Use `status`, `source` and `trust_assessed` for new integrations.
 
 ### Add CI
 
@@ -176,20 +192,22 @@ npx agent-security-scanner-mcp share-kit --scan-result scan-result.json --output
 
 | Command | Use |
 | --- | --- |
-| `scan-project <dir>` | Full project scan with A-F grade |
+| `scan-project <dir>` | Review eligible files and report coverage |
 | `scan-security <file>` | Single-file security scan |
 | `scan-diff --base main --target HEAD` | Scan changed files only |
 | `scan-mcp <path>` | Audit an MCP server before install |
 | `scan-prompt "<text>"` | Detect prompt injection and jailbreak attempts |
 | `scan-action <type> <value>` | Pre-execution safety check for shell/file/network actions |
-| `check-package <name> <ecosystem>` | Verify one package exists |
-| `scan-packages <file> <ecosystem>` | Verify imports/dependencies in a file |
+| `check-package <name> <ecosystem>` | Look up a package name in bundled data |
+| `scan-packages <file> <ecosystem>` | Compare imported names with bundled data |
 | `doctor` | Check local setup health |
 | `quickstart --client cursor` | Generate repo-specific next steps |
 | `share-kit` | Generate public-safe launch/share copy |
 | `export-vanta` | Export scan evidence to the ProofLayer Vanta integration |
 
-All scanner outputs support context-friendly verbosity:
+For `scan-project`, `scan-mcp` and `scan-security`, exit code 0 means a completed scan with no reported findings, 1 indicates findings and 2 indicates an incomplete scan. Input and command errors can also exit nonzero. Check the JSON output for details.
+
+Choose how much detail to return.
 
 ```bash
 --verbosity minimal   # counts only, best for CI
@@ -206,19 +224,19 @@ When installed as an MCP server, agents get these tool families:
 | `scan_security`, `fix_security`, `scan_git_diff`, `scan_project` | Code and repo security |
 | `scan_mcp_server`, `scan_skill` | MCP and AI skill security |
 | `scan_agent_prompt`, `scan_agent_action` | Prompt/action safety |
-| `check_package`, `scan_packages` | Package hallucination detection |
+| `check_package`, `scan_packages` | Offline package name checks |
 | `sbom_generate`, `sbom_scan_vulnerabilities`, `sbom_diff`, `sbom_export_report` | Supply-chain and release evidence |
 | `get_compliance_controls`, `evaluate_compliance` | SOC2/GDPR/AIUC-1 technical evidence |
 | `scanner_health` | Runtime diagnostics |
 
 ## Why Developers Install It
 
-- One `npx` command gives an A-F security grade for AI-written code.
+- One `npx` command reports file coverage and grades completed project scans.
 - MCP-specific checks catch risks that normal SAST tools miss.
 - Package hallucination detection checks 4.3M+ package names across npm, PyPI, RubyGems, crates.io, pub.dev, CPAN, and raku.land.
 - Output is compact by default so coding agents can read it without burning the context window.
 - Works as a CLI, MCP server, GitHub Action workflow, Apify Actor, and semantic review agent.
-- MIT licensed.
+- The project uses the MIT license. Third-party rules may have separate terms.
 
 ## Semantic Code Review
 
@@ -289,4 +307,4 @@ Run `npx agent-security-scanner-mcp scan-project . --verbosity compact`.
 
 ## License
 
-MIT
+See the [MIT license](./LICENSE) for the project and the [rule metadata review](./benchmarks/SCORECARD.md#rule-provenance) for third-party material.
