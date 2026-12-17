@@ -42,6 +42,11 @@ jobs:
         run: pip install -r requirements.txt
       - name: Install Node dependencies
         run: npm ci
+      - name: Check rule metadata and npm package contents
+        if: matrix.python-mode == 'ast'
+        run: |
+          python -m pytest tests/test_rule_inventory.py -q
+          npm pack --ignore-scripts --dry-run --json | python scripts/rule_inventory.py --check-pack --include-loader
       - name: Run Node tests
         run: npm test
       - name: Run AST engine tests
