@@ -1,5 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { MCPTestClient } from './helpers.js';
+import { checkPackage } from '../src/tools/check-package.js';
+
+// Package lists are loaded in the MCP subprocess only.
+it('reports missing local data without classifying the package', async () => {
+  const response = await checkPackage({ package_name: 'express', ecosystem: 'npm' });
+  const result = JSON.parse(response.content[0].text);
+  expect(result).toMatchObject({ status: 'unknown', source: null, trust_assessed: false });
+  expect(result.legitimate).toBeUndefined();
+  expect(result.hallucinated).toBeUndefined();
+});
 
 describe('check_package tool', () => {
   let client;
@@ -14,7 +24,7 @@ describe('check_package tool', () => {
   });
 
   // Bloom filter ecosystems (pypi, rubygems)
-  it('should detect requests as legitimate pypi package via bloom filter', async () => {
+  it('reports a Bloom filter hit as a possible name match only', async () => {
     const result = await client.callTool('check_package', {
       package_name: 'requests',
       ecosystem: 'pypi'
@@ -22,6 +32,9 @@ describe('check_package tool', () => {
     expect(result.legitimate).toBe(true);
     expect(result.hallucinated).toBe(false);
     expect(result.bloom_filter).toBe(true);
+    expect(result).toMatchObject({ status: 'possible_match', source: 'bloom_filter', trust_assessed: false });
+    expect(result.recommendation).toMatch(/possible match/i);
+    expect(result.recommendation).not.toMatch(/safe to use|exists in registry/i);
   });
 
   it('should detect fake-pkg-xyz as hallucinated pypi package', async () => {
@@ -30,6 +43,9 @@ describe('check_package tool', () => {
       ecosystem: 'pypi'
     });
     expect(result.hallucinated).toBe(true);
+    expect(result).toMatchObject({ status: 'not_in_snapshot', source: 'bloom_filter', trust_assessed: false });
+    expect(result.recommendation).toMatch(/absent from bundled data/i);
+    expect(result.recommendation).not.toMatch(/not found in registry/i);
   });
 
   it('should detect rails as legitimate rubygems package via bloom filter', async () => {
@@ -52,7 +68,17 @@ describe('check_package tool', () => {
   });
 
   // Text-based ecosystems (dart, crates)
-  it('should detect flutter as legitimate dart package', async () => {
+  it('distinguishes exact list matches from SDK and Bloom filter matches', async () => {
+    const result = await client.callTool('check_package', {
+      package_name: 'http',
+      ecosystem: 'dart'
+    });
+    expect(result).toMatchObject({ status: 'matched', source: 'bundled_list', trust_assessed: false });
+    expect(result.recommendation).toMatch(/safety was not assessed/i);
+    expect(result.recommendation).not.toMatch(/safe to use|exists in registry/i);
+  });
+
+  it('reports Flutter as an SDK match without a registry claim', async () => {
     const result = await client.callTool('check_package', {
       package_name: 'flutter',
       ecosystem: 'dart'
@@ -60,6 +86,9 @@ describe('check_package tool', () => {
     expect(result.legitimate).toBe(true);
     expect(result.hallucinated).toBe(false);
     expect(result.confidence).toBe('high');
+    expect(result).toMatchObject({ status: 'matched', source: 'dart_sdk', trust_assessed: false });
+    expect(result.recommendation).toMatch(/Flutter SDK/);
+    expect(result.recommendation).not.toMatch(/safe to use|exists in registry/i);
   });
 
   it('should detect flutter_test as legitimate dart package', async () => {

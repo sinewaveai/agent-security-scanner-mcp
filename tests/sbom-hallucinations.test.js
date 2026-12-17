@@ -5,7 +5,7 @@ import { dirname } from 'path';
 import { mkdtempSync, copyFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { loadPackageLists } from '../src/tools/check-package.js';
-import { sbomCheckHallucinations } from '../src/tools/sbom-hallucinations.js';
+import { sbomCheckHallucinations, summarizePackageNames } from '../src/tools/sbom-hallucinations.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturesDir = join(__dirname, 'fixtures', 'sbom');
@@ -63,7 +63,17 @@ describe('sbom-hallucinations', () => {
     rmSync(tmp, { recursive: true });
   });
 
-  it('checks npm packages against registry', async () => {
+  it('reports local lookup sources without asserting package trust', () => {
+    const output = summarizePackageNames([
+      { name: 'express', ecosystem: 'npm' },
+      { name: 'missing-package-for-offline-tests', ecosystem: 'dart' },
+    ], 'full');
+    expect(output.trust_assessed).toBe(false);
+    expect(output.legitimate_packages[0]).toMatchObject({ status: 'possible_match', source: 'bloom_filter' });
+    expect(output.hallucinated_packages[0]).toMatchObject({ status: 'not_in_snapshot', source: 'bundled_list' });
+  });
+
+  it('checks npm package names against bundled data', async () => {
     const tmp = makeTmp();
     copyFileSync(join(fixturesDir, 'package-lock-v2.json'), join(tmp, 'package-lock.json'));
 
@@ -71,6 +81,7 @@ describe('sbom-hallucinations', () => {
     const output = parseResult(result);
 
     expect(output.total_checked).toBeGreaterThan(0);
+    expect(output.trust_assessed).toBe(false);
     expect(output.legitimate_count).toBeGreaterThan(0);
     // All packages in the v2 fixture are real npm packages
     expect(output.hallucinated_count).toBe(0);

@@ -10,10 +10,9 @@ import { discoverDependencies } from './lockfile-parsers.js';
 import { serialize } from './cyclonedx.js';
 import { componentFromBomComponent } from './sbom-component.js';
 import { queryBatch } from './osv-client.js';
-import { isHallucinated } from '../tools/check-package.js';
+import { summarizePackageNames } from '../tools/sbom-hallucinations.js';
 import { ecosystemFromPurlType } from './purl.js';
 
-const HALLUCINATION_ECOSYSTEMS = new Set(['npm', 'pypi', 'rubygems', 'dart', 'perl', 'raku', 'crates']);
 const CATEGORY_DEFAULTS = [
   'exfiltration', 'info-exposure', 'crypto', 'permissions', 'auth',
   'prompt-injection', 'supply-chain', 'injection', 'xss', 'ssrf',
@@ -44,6 +43,9 @@ export async function collectEvidence({ directory, sbomPath, baselinePath, toolV
   try {
     const result = await scanProject({ directory_path: directory, verbosity: 'full' });
     const raw = JSON.parse(result.content[0].text);
+    if (raw.error || (raw.scan_status && raw.scan_status !== 'complete')) {
+      throw new Error(raw.error || raw.message || 'Project scan incomplete');
+    }
     scanData = raw;
     toolsRun.push('scan_project', 'scan_security');
   } catch (err) {
@@ -120,30 +122,7 @@ export async function collectEvidence({ directory, sbomPath, baselinePath, toolV
   let hallucinationData = null;
   if (components && components.length > 0) {
     try {
-      const hallucinated = [];
-      const unsupported = [];
-      let legitimateCount = 0;
-
-      for (const comp of components) {
-        if (!HALLUCINATION_ECOSYSTEMS.has(comp.ecosystem)) {
-          unsupported.push({ name: comp.name, ecosystem: comp.ecosystem });
-          continue;
-        }
-        const result = isHallucinated(comp.name, comp.ecosystem);
-        if (result && result.hallucinated) {
-          hallucinated.push({ name: comp.name, ecosystem: comp.ecosystem, confidence: result.confidence || 'medium' });
-        } else {
-          legitimateCount++;
-        }
-      }
-
-      hallucinationData = {
-        hallucinated_count: hallucinated.length,
-        unsupported_count: unsupported.length,
-        legitimate_count: legitimateCount,
-        hallucinated_packages: hallucinated,
-        unsupported_packages: unsupported,
-      };
+      hallucinationData = summarizePackageNames(components);
       toolsRun.push('sbom_check_hallucinations');
     } catch (err) {
       errors.push({ source: 'sbom_check_hallucinations', message: err.message });
@@ -227,13 +206,7 @@ export async function collectEvidence({ directory, sbomPath, baselinePath, toolV
         by_severity: vulnData.by_severity,
         vulnerabilities: verbosity === 'full' ? vulnData.vulnerabilities : undefined,
       } : null,
-      hallucinations: hallucinationData ? {
-        hallucinated_count: hallucinationData.hallucinated_count,
-        unsupported_count: hallucinationData.unsupported_count,
-        legitimate_count: hallucinationData.legitimate_count,
-        hallucinated_packages: hallucinationData.hallucinated_packages,
-        unsupported_packages: hallucinationData.unsupported_packages,
-      } : null,
+      hallucinations: hallucinationData,
       drift: driftData,
     },
   };

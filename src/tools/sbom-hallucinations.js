@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { existsSync, readFileSync } from 'fs';
 import { discoverDependencies } from '../lib/lockfile-parsers.js';
 import { componentFromBomComponent } from '../lib/sbom-component.js';
-import { isHallucinated } from './check-package.js';
+import { lookupPackageName } from './check-package.js';
 
 // Ecosystems supported by the hallucination checker (bloom filters + text sets)
 const SUPPORTED_ECOSYSTEMS = new Set(['npm', 'pypi', 'rubygems', 'dart', 'perl', 'raku', 'crates']);
@@ -39,77 +39,51 @@ export async function sbomCheckHallucinations({ directory_path, sbom_path, verbo
     components = componentList.components;
   }
 
+  const response = summarizePackageNames(components, verbosity);
+  return {
+    content: [{ type: 'text', text: JSON.stringify(response, null, 2) }],
+  };
+}
+
+// Share the same offline name checks and coverage counts with compliance reports.
+export function summarizePackageNames(components, verbosity = 'compact') {
   const hallucinated = [];
   const unsupported = [];
   const legitimate = [];
 
-  for (const component of components) {
-    const eco = component.ecosystem;
-
-    // Check if ecosystem is supported
-    if (!SUPPORTED_ECOSYSTEMS.has(eco)) {
-      unsupported.push({
-        name: component.name,
-        version: component.version,
-        ecosystem: eco,
-        status: 'unsupported_ecosystem',
-        message: `Registry verification not available for ${eco} ecosystem.`,
-      });
+  for (const { name, version, ecosystem } of components) {
+    const entry = { name, version, ecosystem };
+    if (!SUPPORTED_ECOSYSTEMS.has(ecosystem)) {
+      const reason = `Bundled name lookup is not available for ${ecosystem}.`;
+      unsupported.push({ ...entry, status: 'unsupported_ecosystem', reason, message: reason });
       continue;
     }
 
-    const result = isHallucinated(component.name, eco);
-    if (result && result.hallucinated) {
-      hallucinated.push({
-        name: component.name,
-        version: component.version,
-        ecosystem: eco,
-        confidence: result.confidence || 'medium',
-        similar_packages: result.similar_packages || [],
-      });
+    const result = lookupPackageName(name, ecosystem);
+    entry.status = result.status;
+    entry.source = result.source;
+    if (result.status === 'unknown') {
+      unsupported.push({ ...entry, reason: result.reason, message: result.reason });
+    } else if (result.hallucinated) {
+      hallucinated.push({ ...entry, confidence: result.confidence, similar_packages: [] });
     } else {
-      legitimate.push({ name: component.name, ecosystem: eco });
+      legitimate.push(entry);
     }
   }
 
-  const level = verbosity || 'compact';
-  let response;
-  switch (level) {
-    case 'minimal':
-      response = {
-        total_checked: components.length,
-        legitimate_count: legitimate.length,
-        hallucinated_count: hallucinated.length,
-        unsupported_count: unsupported.length,
-      };
-      break;
-    case 'full':
-      response = {
-        total_checked: components.length,
-        legitimate_count: legitimate.length,
-        hallucinated_count: hallucinated.length,
-        unsupported_count: unsupported.length,
-        hallucinated_packages: hallucinated,
-        unsupported_packages: unsupported,
-        legitimate_packages: legitimate,
-      };
-      break;
-    case 'compact':
-    default:
-      response = {
-        total_checked: components.length,
-        legitimate_count: legitimate.length,
-        hallucinated_count: hallucinated.length,
-        unsupported_count: unsupported.length,
-        hallucinated_packages: hallucinated,
-        unsupported_packages: unsupported,
-      };
-      break;
-  }
-
-  return {
-    content: [{ type: 'text', text: JSON.stringify(response, null, 2) }],
+  const summary = {
+    trust_assessed: false,
+    total_checked: components.length,
+    legitimate_count: legitimate.length,
+    hallucinated_count: hallucinated.length,
+    unsupported_count: unsupported.length,
   };
+  if (verbosity !== 'minimal') {
+    summary.hallucinated_packages = hallucinated;
+    summary.unsupported_packages = unsupported;
+  }
+  if (verbosity === 'full') summary.legitimate_packages = legitimate;
+  return summary;
 }
 
 function error(msg) {

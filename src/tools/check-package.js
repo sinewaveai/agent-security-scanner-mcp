@@ -97,11 +97,30 @@ export function isHallucinated(packageName, ecosystem) {
     return {
       hallucinated: !mightExist,
       bloomFilter: true,
-      note: mightExist ? "Package likely exists (bloom filter match)" : "Package not found in bloom filter"
+      note: mightExist ? "Possible match in the bundled Bloom filter" : "Name absent from the bundled Bloom filter"
     };
   }
 
   return { unknown: true, reason: `No package list loaded for ${ecosystem}` };
+}
+
+// Keep the legacy booleans and confidence scoped to the offline name lookup.
+// Neither a list entry nor a Bloom filter match establishes publisher trust.
+export function lookupPackageName(packageName, ecosystem) {
+  const check = isHallucinated(packageName, ecosystem);
+  const base = { package: packageName, trust_assessed: false };
+  if (check.unknown) {
+    return { ...base, status: "unknown", source: null, reason: check.reason };
+  }
+  return {
+    ...base,
+    status: check.hallucinated ? "not_in_snapshot" : check.bloomFilter ? "possible_match" : "matched",
+    source: check.sdkPackage ? "dart_sdk" : check.bloomFilter ? "bloom_filter" : "bundled_list",
+    legitimate: !check.hallucinated,
+    hallucinated: check.hallucinated,
+    confidence: check.bloomFilter ? "medium" : "high",
+    bloom_filter: !!check.bloomFilter
+  };
 }
 
 // Get total packages count for an ecosystem
@@ -138,49 +157,44 @@ export function getPackageStats() {
 
 // Schema for check_package tool
 export const checkPackageSchema = {
-  package_name: z.string().describe("The package name to verify"),
+  package_name: z.string().describe("The package name to look up in bundled data"),
   ecosystem: z.enum(["dart", "perl", "raku", "npm", "pypi", "rubygems", "crates"]).describe("The package ecosystem (dart=pub.dev, perl=CPAN, raku=raku.land, npm=npmjs, pypi=PyPI, rubygems=RubyGems, crates=crates.io)")
 };
 
 // Handler for check_package tool
 export async function checkPackage({ package_name, ecosystem }) {
-  const result = isHallucinated(package_name, ecosystem);
+  const result = lookupPackageName(package_name, ecosystem);
 
-  if (result.unknown) {
+  if (result.status === "unknown") {
     return {
       content: [{
         type: "text",
         text: JSON.stringify({
-          package: package_name,
+          ...result,
           ecosystem,
-          status: "unknown",
-          reason: result.reason,
           suggestion: "Load package list or verify manually at the package registry"
         }, null, 2)
       }]
     };
   }
 
-  const exists = !result.hallucinated;
-  const confidence = result.bloomFilter ? "medium" : "high";
-  const totalPackages = getTotalPackages(ecosystem);
-
-  // Enhanced response with typosquatting and dependency confusion checks
+  let summary = "Name found in the bundled package list.";
+  if (result.hallucinated) {
+    summary = "Name absent from bundled data. Check the current registry for this name.";
+  } else if (result.status === "possible_match") {
+    summary = "Possible match in the bundled Bloom filter. Confirm the name in the current registry.";
+  } else if (result.source === "dart_sdk") {
+    summary = "Name matches a Flutter SDK package.";
+  }
   const response = {
-    package: package_name,
+    ...result,
     ecosystem,
-    legitimate: exists,
-    hallucinated: !exists,
-    confidence,
-    bloom_filter: !!result.bloomFilter,
-    total_known_packages: totalPackages,
-    recommendation: exists
-      ? "Package exists in registry - safe to use"
-      : "POTENTIAL HALLUCINATION - Package not found in registry. Verify before using!"
+    total_known_packages: getTotalPackages(ecosystem),
+    recommendation: `${summary} Package safety was not assessed. Review the publisher and contents before use.`
   };
 
   // If package not found, check for typosquatting
-  if (!exists) {
+  if (result.hallucinated) {
     const similar = findSimilarPackages(package_name, ecosystem);
     if (similar.length > 0) {
       response.typosquatting = {

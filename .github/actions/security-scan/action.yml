@@ -164,8 +164,7 @@ runs:
     # -----------------------------------------------------------------------
     # Step 6: Run package hallucination checks (optional)
     #
-    # Scans changed files for import statements and checks whether the
-    # imported packages actually exist in their respective ecosystems.
+    # Compare imported names against the bundled package snapshots.
     # -----------------------------------------------------------------------
     - name: Run package hallucination checks
       if: inputs.scan_packages == 'true'
@@ -210,15 +209,20 @@ runs:
           esac
 
           if [ -n "$ECOSYSTEM" ]; then
-            RESULT=$(agent-security-scanner-mcp scan-packages "$FILE" "$ECOSYSTEM" --verbosity minimal 2>&1 || true)
-            H_COUNT=$(echo "$RESULT" | python3 -c "
+            RESULT=$(agent-security-scanner-mcp scan-packages "$FILE" "$ECOSYSTEM" --verbosity minimal)
+            RESULT_EXIT=$?
+            if [ "$RESULT_EXIT" -gt 1 ]; then
+              echo "::error::Package lookup could not complete."
+              exit 1
+            fi
+            H_COUNT=$(printf '%s' "$RESULT" | python3 -c "
         import json, sys
-        try:
-            data = json.load(sys.stdin)
-            print(data.get('hallucinated_count', 0))
-        except Exception:
-            print(0)
-        " 2>/dev/null)
+        data = json.load(sys.stdin)
+        count = data.get('hallucinated', data.get('hallucinated_count'))
+        if type(count) is not int or count < 0 or data.get('error') or data.get('unknown', data.get('unknown_count')):
+            sys.exit('Incomplete package lookup')
+        print(count)
+        ") || exit 1
             HALLUCINATED=$((HALLUCINATED + H_COUNT))
           fi
         done
@@ -227,7 +231,7 @@ runs:
         echo "hallucinated_count=$HALLUCINATED" >> "$GITHUB_OUTPUT"
 
         if [ "$HALLUCINATED" -gt 0 ]; then
-          echo "::warning::Found $HALLUCINATED potentially hallucinated package(s)"
+          echo "::warning::Found $HALLUCINATED package name(s) missing from bundled data"
         fi
 
     # -----------------------------------------------------------------------
@@ -356,7 +360,7 @@ runs:
           body += `| Warnings | ${warningCount} |\n`;
 
           if (hallucinatedCount !== '0') {
-            body += `| Hallucinated packages | ${hallucinatedCount} |\n`;
+            body += `| Names absent from bundled data | ${hallucinatedCount} |\n`;
           }
 
           body += `\n**Severity threshold:** \`${threshold}\`\n\n`;
