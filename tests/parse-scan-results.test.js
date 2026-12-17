@@ -11,6 +11,33 @@ function runParser(filePath) {
 }
 
 describe('parse_scan_results.py', () => {
+  it.each([
+    { grade: 'A', files_scanned: 0 },
+    { scan_status: 'partial', files_scanned: 1, issues_count: 0 },
+    { scan_status: 'not_scanned', issues: [] },
+    { grade: null, issues_count: 0 }
+  ])('rejects incomplete coverage %j', (result) => {
+    const dir = mkdtempSync(join(tmpdir(), 'scan-parse-'));
+    try {
+      const file = join(dir, 'scan-results.json');
+      writeFileSync(file, JSON.stringify(result));
+      expect(() => runParser(file)).toThrow(/did not complete/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts a diff with no changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scan-parse-'));
+    try {
+      const file = join(dir, 'scan-results.json');
+      writeFileSync(file, JSON.stringify({ files_scanned: 0, issues_count: 0 }));
+      expect(runParser(file)).toBe('0\t0\t0');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('parses valid compact/flat issue output', () => {
     const dir = mkdtempSync(join(tmpdir(), 'scan-parse-'));
     const file = join(dir, 'scan-results.json');

@@ -184,6 +184,9 @@ const GRADE_ORDER = { A: 4, B: 3, C: 2, D: 1, F: 0 };
 export function evaluatePolicy(scanResult, config) {
   const violations = [];
   const policy = config && config.policy ? config.policy : DEFAULT_CONFIG.policy;
+  if (scanResult.scan_status && scanResult.scan_status !== 'complete') {
+    violations.push('Policy could not be verified because the scan was incomplete.');
+  }
 
   // Check block_on severity
   const blockOn = policy.block_on || 'error';
@@ -218,10 +221,12 @@ export function evaluatePolicy(scanResult, config) {
 
   // Check required_grade
   if (policy.required_grade) {
-    const actualGrade = scanResult.grade || 'A';
+    const actualGrade = scanResult.grade;
     const requiredLevel = GRADE_ORDER[policy.required_grade] ?? 0;
-    const actualLevel = GRADE_ORDER[actualGrade] ?? 0;
-    if (actualLevel < requiredLevel) {
+    const actualLevel = GRADE_ORDER[actualGrade];
+    if (actualLevel === undefined) {
+      violations.push(`Policy violation: required_grade (${policy.required_grade}) cannot be verified without a grade`);
+    } else if (actualLevel < requiredLevel) {
       violations.push(`Policy violation: grade ${actualGrade} does not meet required_grade (${policy.required_grade})`);
     }
   }

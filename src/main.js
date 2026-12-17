@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 
 import { scanSecurity } from './tools/scan-security.js';
 import { scanMcpServer } from './tools/scan-mcp.js';
+import { summarizeCoverage } from './lib/scan-coverage.js';
 
 const execFileAsync = promisify(execFile);
 const SEVERITY_RANK = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
@@ -126,6 +127,12 @@ function parseToolResult(result) {
   return JSON.parse(text);
 }
 
+// Full and compact results include an issues array, even for a completed clean scan.
+function fileScanStatus(result) {
+  if (result?.error || result?.skipped || !Array.isArray(result?.issues)) return 'not_scanned';
+  return result.scan_status ?? 'complete';
+}
+
 function scannerLineToOutputLine(finding) {
   const rawLine = typeof finding.line === 'number' ? finding.line : finding.location?.line;
   if (typeof rawLine !== 'number') return undefined;
@@ -224,7 +231,7 @@ export function normalizeScannerOutput(scannerOutput, options = {}) {
     .filter((finding) => (SEVERITY_RANK[finding.severity] ?? 0) >= minRank);
 }
 
-export function createSarif(findings) {
+export function createSarif(findings, scanStatus) {
   const ruleMap = new Map();
   for (const finding of findings) {
     if (!ruleMap.has(finding.ruleId)) {
@@ -241,6 +248,7 @@ export function createSarif(findings) {
     version: '2.1.0',
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
     runs: [{
+      invocations: scanStatus ? [{ executionSuccessful: scanStatus === 'complete' }] : undefined,
       tool: {
         driver: {
           name: 'ProofLayer Agent Security Scanner',
@@ -273,7 +281,8 @@ export function createSummary({ input, scannerOutput, findings, source }) {
     byCategory[finding.category] = (byCategory[finding.category] || 0) + 1;
   }
 
-  const postureScore = Math.max(
+  const incomplete = scannerOutput.scan_status === 'partial' || scannerOutput.scan_status === 'not_scanned';
+  const postureScore = incomplete ? null : Math.max(
     0,
     100
       - bySeverity.critical * 25
@@ -286,7 +295,11 @@ export function createSummary({ input, scannerOutput, findings, source }) {
   return {
     target: input.target,
     source,
-    grade: scannerOutput.grade || null,
+    grade: incomplete ? null : scannerOutput.grade || null,
+    scanStatus: scannerOutput.scan_status,
+    scanMessage: scannerOutput.message,
+    manifestStatus: scannerOutput.manifest_status,
+    semanticStatus: scannerOutput.semantic_status,
     filesScanned: scannerOutput.files_scanned || 0,
     findingsCount: findings.length,
     bySeverity,
@@ -405,10 +418,11 @@ async function collectRepositoryFiles(rootDir, fileLimit = DEFAULT_REPOSITORY_SC
   const files = [];
   const skipped = [];
   const excluded = [];
+  let capped = false;
   const includeTestFiles = normalizeBooleanOption(options.includeTestFiles, DEFAULT_INCLUDE_TEST_FILES);
 
   async function walk(currentDir) {
-    if (files.length >= fileLimit) return;
+    if (capped) return;
     let entries;
     try {
       entries = (await readdir(currentDir, { withFileTypes: true }))
@@ -422,7 +436,7 @@ async function collectRepositoryFiles(rootDir, fileLimit = DEFAULT_REPOSITORY_SC
     }
 
     for (const entry of entries) {
-      if (files.length >= fileLimit) return;
+      if (capped) return;
       const fullPath = join(currentDir, entry.name);
       const relativePath = relative(rootDir, fullPath) || entry.name;
       if (entry.isDirectory()) {
@@ -451,16 +465,22 @@ async function collectRepositoryFiles(rootDir, fileLimit = DEFAULT_REPOSITORY_SC
         continue;
       }
 
+      // Reaching the exact limit need not mean any eligible files were omitted.
+      if (files.length >= fileLimit) {
+        capped = true;
+        return;
+      }
       files.push(fullPath);
     }
   }
 
   await walk(rootDir);
-  return { files, skipped, excluded, capped: files.length >= fileLimit };
+  return { files, skipped, excluded, capped };
 }
 
 function calculateRepositoryGrade(issueCount, fileCount, errorCount) {
-  if (fileCount === 0 || issueCount === 0) return 'A';
+  if (fileCount === 0) return null;
+  if (issueCount === 0) return 'A';
   const density = issueCount / fileCount;
   if (errorCount === 0 && density < 0.5) return 'B';
   if (errorCount <= 2 && density < 1.5) return 'C';
@@ -529,6 +549,7 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
   const { files, skipped, excluded, capped } = await collectRepositoryFiles(directoryPath, fileLimit, { includeTestFiles });
   const issues = [];
   const scanErrors = [...skipped];
+  const scannedFiles = [];
   const bySeverity = { error: 0, warning: 0, info: 0 };
   const byCategory = {};
   const byFile = {};
@@ -559,7 +580,7 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
       scanMode: scanMode === 'quick' ? 'apify-repository-quick' : 'apify-repository-analyzer',
       status: 'scanning_file',
       filesDiscovered: files.length,
-      filesScanned: index,
+      filesScanned: scannedFiles.length,
       currentFileIndex,
       currentFile: relativeFile,
       issuesCount: issues.length,
@@ -583,8 +604,16 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
           enable_semantic: false
         }, perFileTimeoutSeconds);
         const parsed = parseToolResult(result);
-        fileIssues = Array.isArray(parsed.issues) ? parsed.issues : [];
+        const status = fileScanStatus(parsed);
+        if (status === 'not_scanned') {
+          throw new Error(parsed?.error || parsed?.message || 'No scan result');
+        }
+        if (status === 'partial') {
+          scanErrors.push({ path: relativeFile, reason: parsed.message || 'Incomplete file result' });
+        }
+        fileIssues = parsed.issues;
       }
+      scannedFiles.push(relativeFile);
       byFile[relativeFile] = fileIssues.length;
 
       for (const issue of fileIssues) {
@@ -602,11 +631,11 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
       });
     }
 
-    const filesScanned = index + 1;
+    const filesScanned = scannedFiles.length;
     console.log(`[Apify] Scanned ${filesScanned}/${files.length} file(s), issues=${issues.length}`);
     await writeRepositoryProgress({
       scanMode: scanMode === 'quick' ? 'apify-repository-quick' : 'apify-repository-analyzer',
-      status: filesScanned === files.length ? 'finalizing' : 'running',
+      status: currentFileIndex === files.length ? 'finalizing' : 'running',
       filesDiscovered: files.length,
       filesScanned,
       issuesCount: issues.length,
@@ -620,6 +649,7 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
     });
   }
 
+  const coverage = summarizeCoverage({ filesScanned: scannedFiles.length, errors: scanErrors, capped });
   return {
     directory: directoryPath,
     scan_mode: scanMode === 'quick' ? 'apify-repository-quick' : 'apify-repository-analyzer',
@@ -627,28 +657,32 @@ async function scanRepositoryForActor(directoryPath, options = {}) {
     include_test_files: includeTestFiles,
     excluded_files: excluded.length,
     excluded_file_examples: excluded.slice(0, 25),
-    files_scanned: files.length,
+    ...coverage,
+    files_discovered: files.length,
     scan_limit: fileLimit,
     per_file_timeout_seconds: perFileTimeoutSeconds,
     issues_count: issues.length,
-    grade: calculateRepositoryGrade(issues.length, files.length, bySeverity.error || 0),
+    grade: coverage.scan_status === 'complete'
+      ? calculateRepositoryGrade(issues.length, scannedFiles.length, bySeverity.error || 0)
+      : null,
     by_severity: bySeverity,
     by_category: byCategory,
     by_file: byFile,
     issues,
-    scanned_files: files.map((filePath) => relative(directoryPath, filePath) || basename(filePath)),
-    scan_errors: scanErrors.length > 0 ? scanErrors : undefined,
+    scanned_files: scannedFiles,
     capped
   };
 }
 
 export async function runScanner(preparedTarget) {
   if (preparedTarget.kind === 'code') {
-    return parseToolResult(await scanSecurity({
+    const result = parseToolResult(await scanSecurity({
       file_path: preparedTarget.path,
       verbosity: 'full',
       include_context: true
     }));
+    const status = fileScanStatus(result);
+    return { ...result, scan_status: status, files_scanned: status === 'not_scanned' ? 0 : 1 };
   }
 
   if (preparedTarget.kind === 'mcpServer' || preparedTarget.kind === 'agentConfig') {
@@ -690,7 +724,7 @@ export async function runActor(input) {
       severityThreshold: normalizedInput.severityThreshold,
       targetLabel: basename(preparedTarget.path)
     });
-    const sarif = createSarif(findings);
+    const sarif = createSarif(findings, scannerOutput.scan_status);
     const summary = createSummary({
       input: normalizedInput,
       scannerOutput,
@@ -711,8 +745,9 @@ export async function runActor(input) {
     await Actor.setValue('PROGRESS', {
       scanMode: summary.scanMode,
       repositoryScanMode: summary.repositoryScanMode,
-      status: 'complete',
-      filesDiscovered: summary.filesScanned,
+      status: summary.scanStatus || 'complete',
+      scanMessage: summary.scanMessage,
+      filesDiscovered: scannerOutput.files_discovered ?? summary.filesScanned,
       filesScanned: summary.filesScanned,
       issuesCount: summary.findingsCount,
       capped: summary.capped,

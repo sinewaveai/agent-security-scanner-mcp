@@ -15,7 +15,7 @@ export const scanSecuritySchema = {
   file_path: z.string().describe("Path to the file to scan"),
   output_format: z.enum(['json', 'sarif']).optional().describe("Output format: 'json' (default) or 'sarif' for GitHub/GitLab integration"),
   verbosity: z.enum(['minimal', 'compact', 'full']).optional().describe("Response detail level: 'minimal' (counts only), 'compact' (default, actionable info), 'full' (complete metadata)"),
-  engine: z.enum(['auto', 'ast', 'regex', 'semantic', 'all']).optional().describe("Analysis engine: 'auto' (default, AST+semantic with regex fallback), 'ast' (tree-sitter only), 'regex' (regex only), 'semantic' (semantic/CPG only), 'all' (all engines)"),
+  engine: z.enum(['auto', 'ast', 'regex', 'semantic', 'all']).optional().describe("Analysis engine. 'auto' uses available engines. Check semantic_status for optional semantic coverage. 'semantic' requires a compatible parser."),
   project_context: z.boolean().optional().describe("Include project context (framework, security middleware, dependencies)"),
   include_context: z.boolean().optional().describe("Include surrounding code context for each issue"),
   enable_semantic: z.boolean().optional().describe("Enable semantic/CPG analysis (default: true if available)")
@@ -69,7 +69,7 @@ function formatFull(file_path, language, issues) {
 export async function scanSecurity({ file_path, output_format, verbosity, engine, project_context, include_context, enable_semantic, signal, use_daemon }) {
   if (!existsSync(file_path)) {
     return {
-      content: [{ type: "text", text: JSON.stringify({ error: "File not found" }) }]
+      content: [{ type: "text", text: JSON.stringify({ error: "File not found", scan_status: 'not_scanned' }) }]
     };
   }
 
@@ -84,6 +84,7 @@ export async function scanSecurity({ file_path, output_format, verbosity, engine
             file: file_path,
             message: `File too large (${(stats.size / 1024).toFixed(0)}KB). Skipping to avoid timeout. Max size: ${MAX_FILE_SIZE / 1024}KB.`,
             issues_count: 0,
+            scan_status: 'not_scanned',
             skipped: true
           })
         }]
@@ -99,15 +100,17 @@ export async function scanSecurity({ file_path, output_format, verbosity, engine
   // Check file exclusion
   if (shouldExcludeFile(file_path, config)) {
     return {
-      content: [{ type: "text", text: JSON.stringify({ file: file_path, message: "File excluded by configuration", issues_count: 0 }) }]
+      content: [{ type: "text", text: JSON.stringify({
+        file: file_path, message: "File excluded by configuration", issues_count: 0,
+        skipped: true, scan_status: 'not_scanned'
+      }) }]
     };
   }
 
   // Determine which engines to run
   const engineMode = engine || 'auto';
-  const shouldRunSemantic = (enable_semantic !== false) &&
-    (engineMode === 'auto' || engineMode === 'semantic' || engineMode === 'all') &&
-    isSemanticAnalysisAvailable();
+  const semanticEnabled = enable_semantic !== false && ['auto', 'semantic', 'all'].includes(engineMode);
+  let semanticStatus = semanticEnabled ? 'unavailable' : 'disabled';
 
   // Run primary analysis (AST/regex)
   let rawIssues = [];
@@ -115,30 +118,44 @@ export async function scanSecurity({ file_path, output_format, verbosity, engine
     rawIssues = await runAnalyzerAsync(file_path, engineMode === 'all' ? 'auto' : engineMode, signal, {
       useDaemon: use_daemon !== false
     });
-    if (rawIssues.error) {
+    if (!Array.isArray(rawIssues)) {
       return {
-        content: [{ type: "text", text: JSON.stringify(rawIssues) }]
+        content: [{ type: "text", text: JSON.stringify({
+          file: file_path, error: rawIssues?.error || 'Invalid analyzer response', scan_status: 'not_scanned'
+        }) }]
       };
     }
   }
 
   // Run semantic analysis if enabled
-  if (shouldRunSemantic) {
+  if (semanticEnabled && isSemanticAnalysisAvailable()) {
     try {
       const semanticFindings = await runSemanticAnalysis(file_path);
-      if (semanticFindings && semanticFindings.length > 0) {
-        rawIssues = rawIssues.concat(semanticFindings);
-      }
-    } catch (error) {
-      console.error('[SEMANTIC] Analysis failed, continuing without semantic findings:', error.message);
+      if (!Array.isArray(semanticFindings)) throw new Error('Invalid semantic result');
+      rawIssues = rawIssues.concat(semanticFindings);
+      semanticStatus = 'complete';
+    } catch {
+      semanticStatus = 'failed';
     }
   }
 
-  if (rawIssues.error) {
+  if (engineMode === 'semantic' && semanticStatus !== 'complete') {
     return {
-      content: [{ type: "text", text: JSON.stringify(rawIssues) }]
+      content: [{ type: "text", text: JSON.stringify({
+        file: file_path, error: `Semantic analysis ${semanticStatus}. No analysis completed.`,
+        scan_status: 'not_scanned', semantic_status: semanticStatus
+      }) }]
     };
   }
+  // Auto mode can run without the optional adapter. An explicit request or a
+  // failure after the availability check must be visible as partial coverage.
+  const partial = semanticStatus === 'failed' ||
+    (semanticStatus === 'unavailable' && (engineMode === 'all' || enable_semantic === true));
+  const coverage = {
+    scan_status: partial ? 'partial' : 'complete',
+    semantic_status: semanticStatus
+  };
+  if (partial) coverage.message = `Semantic analysis ${semanticStatus}. Only primary results are included.`;
 
   // Cross-engine deduplication
   const dedupedIssues = deduplicateFindings(rawIssues);
@@ -189,10 +206,13 @@ export async function scanSecurity({ file_path, output_format, verbosity, engine
 
   // Return SARIF format if requested (always full detail)
   if (output_format === 'sarif') {
+    const sarif = toSarif(file_path, language, enhancedIssues);
+    sarif.runs[0].properties = { ...sarif.runs[0].properties, ...coverage };
+    sarif.runs[0].invocations = [{ executionSuccessful: !partial }];
     return {
       content: [{
         type: "text",
-        text: JSON.stringify(toSarif(file_path, language, enhancedIssues), null, 2)
+        text: JSON.stringify(sarif, null, 2)
       }]
     };
   }
@@ -210,6 +230,8 @@ export async function scanSecurity({ file_path, output_format, verbosity, engine
     default:
       result = formatCompact(file_path, language, enhancedIssues);
   }
+
+  Object.assign(result, coverage);
 
   // Attach project context if requested
   if (project_context) {

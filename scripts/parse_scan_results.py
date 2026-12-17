@@ -59,6 +59,10 @@ def parse_counts(path: Path) -> tuple[int, int, int]:
     if data.get("error"):
         raise ValueError(f"scanner returned error: {data.get('error')}")
 
+    ungraded_project = "grade" in data and (data["grade"] is None or data.get("files_scanned") == 0)
+    if data.get("scan_status", "complete") != "complete" or ungraded_project:
+        raise ValueError("scanner did not complete the scan")
+
     if not any(
         key in data
         for key in ("issues_count", "total", "issues", "files", "by_severity", "grade")

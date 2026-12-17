@@ -41,7 +41,10 @@ export function saveResult(dirPath, scanResult) {
   const historyEntry = {
     timestamp: now.toISOString(),
     directory: scanResult.directory || dirPath,
-    grade: scanResult.grade || 'A',
+    grade: scanResult.grade ?? null,
+    scan_status: scanResult.scan_status,
+    scan_errors: scanResult.scan_errors,
+    message: scanResult.message,
     files_scanned: scanResult.files_scanned || 0,
     issues_count: scanResult.issues_count || scanResult.total || 0,
     by_severity: scanResult.by_severity || { error: 0, warning: 0, info: 0 },
@@ -101,7 +104,8 @@ export function loadHistory(dirPath, days = 90) {
  * @returns {{ grades: Array<{date: string, grade: string}>, issues: Array<{date: string, total: number, critical: number, warning: number, info: number}> }}
  */
 export function getTrends(dirPath, days = 90) {
-  const history = loadHistory(dirPath, days);
+  // Never turn missing coverage into a grade or an apparent drop in issues.
+  const history = loadHistory(dirPath, days).filter(isComparableScan);
 
   const grades = history.map(entry => ({
     date: entry.timestamp,
@@ -120,6 +124,12 @@ export function getTrends(dirPath, days = 90) {
   });
 
   return { grades, issues };
+}
+
+// Older entries may have recorded an A even when no files were scanned.
+export function isComparableScan(entry) {
+  return entry.files_scanned > 0 && !!entry.grade &&
+    (entry.scan_status === undefined || entry.scan_status === 'complete');
 }
 
 /**
